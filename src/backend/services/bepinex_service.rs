@@ -1,10 +1,11 @@
 use crate::backend::binary::BinaryArch;
 use crate::backend::error::AppResult;
 use crate::backend::services::bepinex_runtime::BepInExRuntime;
-use crate::backend::services::http_download::{download_file, extract_zip};
+use crate::backend::services::http_download::{download_file, extract_zip, zip_is_intact};
 use log::{debug, info, warn};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone, Copy, Debug)]
 pub enum BepInExTargetType {
@@ -151,7 +152,7 @@ fn install_bepinex(
     info!("install_bepinex: {} -> {}", url, dest.display());
     let target_type = BepInExTargetType::Profile;
     let cache_file = cache_path.map(Path::new);
-    let temp = dest.with_extension("zip.tmp");
+    let temp = unique_temp(dest);
 
     let extract = |archive: &Path| {
         emit("extracting", 0.0, "Extracting...", target_type, target_id);
@@ -171,6 +172,9 @@ fn install_bepinex(
         info!("Using cached BepInEx");
         match extract(cache) {
             Ok(()) => return Ok(()),
+            // The archive is fine, so the profile folder is the problem
+            // (full disk, no permission); a new download can't fix that.
+            Err(e) if zip_is_intact(cache) => return Err(e),
             // A damaged cache would otherwise fail every install forever.
             Err(e) => {
                 warn!("Cached BepInEx is unusable, downloading again: {e}");
@@ -204,13 +208,26 @@ fn install_bepinex(
     result
 }
 
+/// A path beside `path`, unique to this call, so concurrent installs and
+/// cache downloads never write to the same file.
+fn unique_temp(path: &Path) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(
+        ".{}-{}.part",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    path.with_file_name(name)
+}
+
 /// Copy `src` to `dest` so `dest` is either absent or complete, never a
 /// partial file that would later pass for a valid cache.
 fn persist(src: &Path, dest: &Path) -> std::io::Result<()> {
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;
     }
-    let part = dest.with_extension("zip.part");
+    let part = unique_temp(dest);
     fs::copy(src, &part)?;
     fs::rename(&part, dest).inspect_err(|_| {
         fs::remove_file(&part).ok();
@@ -224,7 +241,7 @@ pub fn download_bepinex_to_cache(
 ) -> AppResult<()> {
     let cache_file = Path::new(&cache_path);
     // Download beside the cache so an interrupted download never replaces it.
-    let part = cache_file.with_extension("zip.part");
+    let part = unique_temp(cache_file);
 
     emit(
         "downloading",
@@ -379,6 +396,50 @@ mod tests {
             assert_eq!(stages.last().map(String::as_str), Some("failed"));
             assert!(!stages.iter().any(|stage| stage == "complete"));
         }
+    }
+
+    #[test]
+    fn unwritable_destination_keeps_a_good_cache() {
+        let dir = TempDir::new("unwritable-destination");
+        let root = dir.0.join("profile");
+        fs::create_dir_all(&root).unwrap();
+        // A file where the BepInEx folder goes makes extraction fail.
+        fs::write(root.join("BepInEx"), b"in the way").unwrap();
+        let cache = cached_runtime(&dir.0, Some(0x8664));
+        let runtime = BepInExRuntime::new(&root);
+
+        let result = ensure_installed(&runtime, BinaryArch::X64, "unused", Some(&cache), "test");
+
+        assert!(result.is_err());
+        assert!(Path::new(&cache).is_file());
+    }
+
+    #[test]
+    fn damaged_archives_are_detected() {
+        let dir = TempDir::new("damaged-archive");
+        let cache = cached_runtime(&dir.0, Some(0x8664));
+        assert!(zip_is_intact(Path::new(&cache)));
+
+        let mut bytes = fs::read(&cache).unwrap();
+        let truncated = dir.0.join("truncated.zip");
+        fs::write(&truncated, &bytes[..bytes.len() / 2]).unwrap();
+        assert!(!zip_is_intact(&truncated));
+
+        // Flip a byte inside the first entry's data so its CRC no longer matches.
+        let field = |at: usize| usize::from(u16::from_le_bytes([bytes[at], bytes[at + 1]]));
+        let data = 30 + field(26) + field(28);
+        bytes[data] ^= 0xff;
+        let corrupt = dir.0.join("corrupt.zip");
+        fs::write(&corrupt, &bytes).unwrap();
+        assert!(!zip_is_intact(&corrupt));
+    }
+
+    #[test]
+    fn temp_paths_are_unique_per_call() {
+        let cache = Path::new("/cache/bepinex-x64.zip");
+        let (a, b) = (unique_temp(cache), unique_temp(cache));
+        assert_ne!(a, b);
+        assert_eq!(a.parent(), cache.parent());
     }
 
     #[test]
