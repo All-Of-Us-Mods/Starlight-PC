@@ -126,6 +126,9 @@ pub struct AppSettings {
     pub allow_multi_instance_launch: bool,
     #[serde(default = "default_true")]
     pub cache_bepinex: bool,
+    /// Put the Il2CppInteropGcFix patcher into each profile at launch.
+    #[serde(default)]
+    pub il2cpp_gc_fix: bool,
     /// Explicit path to Among Us' `RegionInfo.json` for plain Wine setups,
     /// where the prefix layout (user name inside `drive_c/users`) varies.
     /// Empty means "derive from the Wine prefix".
@@ -171,6 +174,7 @@ impl Default for AppSettings {
             close_on_launch: false,
             allow_multi_instance_launch: false,
             cache_bepinex: true,
+            il2cpp_gc_fix: false,
             linux_wine_region_info_path: String::new(),
             theme_name: default_theme_name(),
             language: default_language(),

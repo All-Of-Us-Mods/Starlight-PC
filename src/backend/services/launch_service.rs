@@ -6,7 +6,7 @@ use crate::backend::services::mod_install_service::{self, InstallModInput};
 use crate::backend::services::profile_service::{self, ProfileEntry};
 #[cfg(windows)]
 use crate::backend::services::xbox_service;
-use crate::backend::services::{profile_instance_service, region_service};
+use crate::backend::services::{gc_fix_service, profile_instance_service, region_service};
 use crate::backend::state::game_runtime::{self, LaunchInstance, PendingLaunch};
 use log::{debug, info, warn};
 use rust_i18n::t;
@@ -651,6 +651,9 @@ pub fn launch_modded_for_profile(profile: ProfileEntry) -> AppResult<()> {
     let bepinex_dll = runtime.assembly_path();
     let dotnet_dir = runtime.dotnet_dir();
     let coreclr_path = runtime.coreclr_path();
+
+    // Before the Xbox copy and instance copies, which both take the profile's files.
+    gc_fix_service::sync(runtime.root(), settings.il2cpp_gc_fix)?;
 
     #[cfg(windows)]
     if matches!(game.game_platform, GamePlatform::Xbox) {

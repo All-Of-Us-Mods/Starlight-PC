@@ -287,15 +287,11 @@ impl Render for LogPanel {
                             .tooltip(t!("log.copy").to_string()),
                     ),
             )
-            .child(
-                div().h(px(320.0)).child(
-                    // Read-only: this is a log viewer, and the text is
-                    // rewritten from the log file on every refresh — typing
-                    // into it would only be undone. `set_value` still applies.
-                    Editor::new(&self.view_input)
-                        .readonly(true)
-                        .size_full(),
-                ),
-            )
+            .child(div().h(px(320.0)).child(
+                // Read-only: this is a log viewer, and the text is
+                // rewritten from the log file on every refresh — typing
+                // into it would only be undone. `set_value` still applies.
+                Editor::new(&self.view_input).readonly(true).size_full(),
+            ))
     }
 }

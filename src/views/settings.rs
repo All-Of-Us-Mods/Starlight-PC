@@ -626,6 +626,14 @@ impl Render for SettingsView {
                 ),
             )
             .description(t!("settings.multi_instance_desc").to_string()),
+            SettingItem::new(
+                t!("settings.il2cpp_gc_fix"),
+                SettingField::switch(
+                    |cx| app_settings::get(cx).il2cpp_gc_fix,
+                    |value, cx| app_settings::update(cx, |s| s.il2cpp_gc_fix = value),
+                ),
+            )
+            .description(t!("settings.il2cpp_gc_fix_desc").to_string()),
         ];
         let launch_page = SettingPage::new(t!("settings.page.launch")).group(
             SettingGroup::new()
