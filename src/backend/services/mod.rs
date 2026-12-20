@@ -4,6 +4,7 @@ pub mod core_service;
 #[cfg(windows)]
 pub mod epic_launch_service;
 pub mod finder_service;
+pub mod gc_fix_service;
 pub mod http_download;
 pub mod installation_service;
 pub mod launch_service;

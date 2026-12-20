@@ -311,6 +311,8 @@ settings:
   close_on_launch_desc: Quit the app after starting the game.
   multi_instance: Allow multiple instances
   multi_instance_desc: "Permit launching more than one game window at a time. Extra instances run from a temporary copy of the profile, so they can start right away without clashing over BepInEx files."
+  il2cpp_gc_fix: "Il2CppInterop GC fix"
+  il2cpp_gc_fix_desc: "Add the Il2CppInteropGcFix patcher to every profile at launch. Reduces memory leaks and keeps the game under about 4 GB, but can be unstable in some cases."
   theme: Theme
   theme_desc: Drop gpui-component theme JSON files into the themes folder to add your own.
   language: Language
