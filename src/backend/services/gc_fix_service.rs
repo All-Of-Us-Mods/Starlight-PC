@@ -19,8 +19,13 @@ const FILE_NAME: &str = "Il2CppInteropGcFix.dll";
 const URL: &str = "https://github.com/AU-Avengers/Il2CppInteropGcFix/releases/download/v1.0.0/Il2CppInteropGcFix.dll";
 const SHA256: &str = "aa52e57acc30336b362f0d0f73d43ebb6f2b8de60a0751ef57b8cd1a94875593";
 
+/// Serializes syncs: overlapping launches would otherwise share the cache's
+/// `.part` download and race over the same profile's patcher file.
+static SYNC_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Add or remove the patcher in `profile_dir` to match `enabled`.
 pub fn sync(profile_dir: &Path, enabled: bool) -> AppResult<()> {
+    let _guard = SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let target = profile_dir.join("BepInEx").join("patchers").join(FILE_NAME);
     if enabled {
         let cache = directories::app_data_dir()?.join("cache").join(FILE_NAME);
