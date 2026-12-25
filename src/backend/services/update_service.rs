@@ -344,16 +344,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_sha256_digest_accepts_valid_digest() {
-        let hex = "a".repeat(64);
-        assert_eq!(
-            parse_sha256_digest(&format!("sha256:{hex}")),
-            Some(hex.clone())
-        );
-    }
-
-    #[test]
-    fn parse_sha256_digest_lowercases_uppercase_hex() {
+    fn parse_sha256_digest_accepts_hex_and_lowercases_it() {
         let upper = "A".repeat(64);
         let lower = "a".repeat(64);
         assert_eq!(parse_sha256_digest(&format!("sha256:{upper}")), Some(lower));
