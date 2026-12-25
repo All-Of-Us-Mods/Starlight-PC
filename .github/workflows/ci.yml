@@ -69,11 +69,10 @@ jobs:
 
   check-windows:
     runs-on: windows-latest
+    env:
+      # cargo unpacks every crate here on each run; C: is much slower than D:.
+      CARGO_HOME: D:\.cargo
     steps:
-      # Defender scans every crate cargo unpacks.
-      - name: Turn off Defender scanning
-        run: Set-MpPreference -DisableRealtimeMonitoring $true
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
