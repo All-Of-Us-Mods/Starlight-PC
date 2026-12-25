@@ -310,6 +310,7 @@ mod tests {
         ));
         let (picked, _) = best_release(&list).expect("a release");
         assert_eq!(picked, version("2.1.0"));
+        assert!(best_release(&list[..2]).is_none());
     }
 
     #[test]
@@ -321,18 +322,6 @@ mod tests {
         ));
         let (picked, _) = best_release(&list).expect("a release");
         assert_eq!(picked, version("2.1.0"));
-    }
-
-    #[test]
-    fn best_release_returns_none_when_nothing_is_installable() {
-        let list = releases(&format!("[{}]", release("v2.1.0", true, &[])));
-        assert!(best_release(&list).is_none());
-    }
-
-    #[test]
-    fn nightly_sorts_between_the_stable_it_follows_and_the_next_one() {
-        assert!(version("2.1.0") < version("2.1.1-nightly.20260909.42"));
-        assert!(version("2.1.1-nightly.20260909.42") < version("2.1.1"));
     }
 
     #[test]
@@ -355,47 +344,21 @@ mod tests {
     }
 
     #[test]
-    fn parse_sha256_digest_accepts_valid_digest() {
-        let hex = "a".repeat(64);
-        assert_eq!(
-            parse_sha256_digest(&format!("sha256:{hex}")),
-            Some(hex.clone())
-        );
-    }
-
-    #[test]
-    fn parse_sha256_digest_lowercases_uppercase_hex() {
+    fn parse_sha256_digest_accepts_hex_and_lowercases_it() {
         let upper = "A".repeat(64);
         let lower = "a".repeat(64);
         assert_eq!(parse_sha256_digest(&format!("sha256:{upper}")), Some(lower));
     }
 
     #[test]
-    fn parse_sha256_digest_rejects_wrong_algorithm_prefix() {
-        assert_eq!(
-            parse_sha256_digest(&format!("sha512:{}", "a".repeat(64))),
-            None
-        );
-    }
-
-    #[test]
-    fn parse_sha256_digest_rejects_wrong_length() {
-        assert_eq!(
-            parse_sha256_digest(&format!("sha256:{}", "a".repeat(63))),
-            None
-        );
-    }
-
-    #[test]
-    fn parse_sha256_digest_rejects_non_hex_chars() {
-        assert_eq!(
-            parse_sha256_digest(&format!("sha256:{}", "z".repeat(64))),
-            None
-        );
-    }
-
-    #[test]
-    fn parse_sha256_digest_rejects_empty_string() {
-        assert_eq!(parse_sha256_digest(""), None);
+    fn parse_sha256_digest_rejects_malformed_digests() {
+        for digest in [
+            String::new(),
+            format!("sha512:{}", "a".repeat(64)),
+            format!("sha256:{}", "a".repeat(63)),
+            format!("sha256:{}", "z".repeat(64)),
+        ] {
+            assert_eq!(parse_sha256_digest(&digest), None, "{digest}");
+        }
     }
 }

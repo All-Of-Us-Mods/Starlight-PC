@@ -17,6 +17,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const STALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Consecutive failed attempts, without any new bytes, before giving up.
 const MAX_ATTEMPTS: u32 = 5;
+/// Wait before a retry, multiplied by the failures so far.
+const RETRY_DELAY: Duration = Duration::from_millis(if cfg!(test) { 1 } else { 1000 });
 const READ_CHUNK: usize = 64 * 1024;
 
 /// Blocking HTTP client with the given timeouts, shared by every backend
@@ -83,7 +85,7 @@ where
             "Download of {url} interrupted at {} bytes, retrying: {error}",
             partial.downloaded
         );
-        std::thread::sleep(Duration::from_secs(u64::from(failures)));
+        std::thread::sleep(RETRY_DELAY * failures);
     }
 }
 

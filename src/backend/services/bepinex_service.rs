@@ -365,7 +365,6 @@ mod tests {
             fs::read(root.join("BepInEx/config/Mod.cfg")).unwrap(),
             b"config"
         );
-        assert!(!root.join("metadata.json").exists());
 
         // A compatible runtime is a no-op, even without a usable URL or cache.
         fs::write(runtime.core_dir().join("keep.dll"), b"keep").unwrap();

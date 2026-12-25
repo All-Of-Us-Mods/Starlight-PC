@@ -22,6 +22,10 @@ on:
       - "flake.nix"
       - "flake.lock"
       - ".github/workflows/ci.yml"
+  # GitHub drops caches nobody has read for 7 days, and a cold run compiles every
+  # dependency (5-9 minutes). Reading main's caches keeps them alive.
+  schedule:
+    - cron: "0 3 */3 * *"
 
 # A new push to the same branch/PR supersedes the previous run.
 concurrency:
@@ -34,23 +38,40 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24 # v31.11.1
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
-          nix_path: nixpkgs=channel:nixos-25.11
+          components: clippy
+
+      - name: Install system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libfontconfig1-dev \
+            libfreetype-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxcb1-dev \
+            libgl-dev \
+            libvulkan-dev
 
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
 
-      - name: cargo check
-        run: nix develop --command cargo check --all-targets
-
       - name: cargo clippy
-        run: nix develop --command cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --all-targets --locked -- -D warnings
 
       - name: cargo test
-        run: nix develop --command cargo test
+        run: cargo test --locked
 
   check-windows:
     runs-on: windows-latest
+    env:
+      # cargo unpacks every crate here on each run; C: is much slower than D:.
+      CARGO_HOME: D:\.cargo
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -60,11 +81,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
 
-      - name: cargo check
-        run: cargo check --all-targets
-
       - name: cargo clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --all-targets --locked -- -D warnings
 
       - name: cargo test
-        run: cargo test
+        run: cargo test --locked

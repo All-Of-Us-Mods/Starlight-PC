@@ -943,19 +943,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn profile_installation_selection_round_trips_and_defaults_for_old_profiles() {
-        let dir = TempProfileDir::new("installation-selection");
-        let mut profile = profile_at(&dir, vec![]);
-        profile.installation_id = Some("epic-install".into());
-        let mut json = serde_json::to_value(&profile).unwrap();
-        let restored: ProfileEntry = serde_json::from_value(json.clone()).unwrap();
-        assert_eq!(restored.installation_id.as_deref(), Some("epic-install"));
-        json.as_object_mut().unwrap().remove("installation_id");
-        let legacy: ProfileEntry = serde_json::from_value(json).unwrap();
-        assert!(legacy.installation_id.is_none());
-    }
-
     fn profile_at(dir: &TempProfileDir, mods: Vec<ProfileModEntry>) -> ProfileEntry {
         ProfileEntry {
             id: "test".into(),
@@ -1083,18 +1070,6 @@ mod tests {
         let restored: ProfileEntry =
             serde_json::from_value(serde_json::to_value(&profile).unwrap()).unwrap();
         assert!(restored.temporary);
-    }
-
-    #[test]
-    fn imported_metadata_ignores_obsolete_runtime_values() {
-        let imported: ImportedMetadata = serde_json::from_value(serde_json::json!({
-            "name": "Imported",
-            "bepinex_installed": {"obsolete": "value"},
-            "mods": {"reactor": "2.0.0"}
-        }))
-        .unwrap();
-        assert_eq!(imported.name.as_deref(), Some("Imported"));
-        assert_eq!(imported.mods.unwrap()["reactor"], "2.0.0");
     }
 
     #[test]

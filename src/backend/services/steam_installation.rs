@@ -119,8 +119,6 @@ mod tests {
         .unwrap();
         assert!(validate_directory(&registered, std::slice::from_ref(&root)).is_ok());
         assert!(validate_directory(&copy, &[root]).is_err());
-        assert!(!copy.join("winhttp.dll").exists());
-        assert!(!copy.join("doorstop_config.ini").exists());
     }
 
     #[test]

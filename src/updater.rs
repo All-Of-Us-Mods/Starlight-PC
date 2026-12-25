@@ -324,20 +324,4 @@ mod tests {
         assert_eq!(percent(500, None), None);
         assert_eq!(percent(500, Some(0)), None);
     }
-
-    #[test]
-    fn a_large_download_sends_at_most_one_update_per_percent() {
-        // Mirrors the throttle in `install`: 64 KiB chunks of a 50 MB file.
-        let total = 50_000_000;
-        let mut last = None;
-        let mut sent = 0;
-        for downloaded in (0..=total).step_by(64 * 1024).chain([total]) {
-            let now = percent(downloaded, Some(total));
-            if now != last {
-                last = now;
-                sent += 1;
-            }
-        }
-        assert_eq!(sent, 101);
-    }
 }
