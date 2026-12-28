@@ -1,12 +1,14 @@
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui::{
-    App, ClickEvent, ElementId, IntoElement, KeyBinding, MouseButton, Pixels, RenderOnce, Role,
-    SharedString, Window, actions, anchored, deferred, div, point, prelude::*, px,
+    App, Axis, ClickEvent, ElementId, IntoElement, KeyBinding, MouseButton, Pixels, RenderOnce,
+    Role, ScrollHandle, SharedString, Window, actions, anchored, deferred, div, point, prelude::*,
+    px,
 };
 
 use super::icon::{Icon, IconName};
-use super::scroll::ScrollArea;
+use super::scroll::Scrollbar;
 use crate::theme::ActiveTheme as _;
 
 actions!(select, [Previous, Next, Pick, Dismiss]);
@@ -77,6 +79,14 @@ impl RenderOnce for Select {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         // The option the keyboard is on while the menu is open.
         let open = window.use_keyed_state(self.id.clone(), cx, |_, _| None::<usize>);
+        let scroll = window
+            .use_keyed_state(
+                ElementId::NamedChild(Arc::new(self.id.clone()), "scroll".into()),
+                cx,
+                |_, _| ScrollHandle::new(),
+            )
+            .read(cx)
+            .clone();
         let cursor = (*open.read(cx)).filter(|_| !self.disabled);
         let count = self.options.len();
         let close = {
@@ -89,10 +99,13 @@ impl RenderOnce for Select {
             }
         };
         let step = |delta: usize| {
-            let open = open.clone();
+            let (open, scroll) = (open.clone(), scroll.clone());
             move |cx: &mut App| {
                 open.update(cx, |open, cx| {
                     *open = open.map(|ix| (ix + delta) % count.max(1));
+                    if let Some(ix) = *open {
+                        scroll.scroll_to_item(ix);
+                    }
                     cx.notify();
                 })
             }
@@ -153,7 +166,25 @@ impl RenderOnce for Select {
                 .bg(theme.popover)
                 .shadow_lg()
                 .occlude()
-                .child(ScrollArea::up_to("options", px(280.0)).children(rows));
+                .child(
+                    div()
+                        .relative()
+                        .child(
+                            div()
+                                .id("options")
+                                .flex()
+                                .flex_col()
+                                .max_h(px(280.0))
+                                .overflow_y_scroll()
+                                .track_scroll(&scroll)
+                                .children(rows),
+                        )
+                        .child(Scrollbar::new(
+                            "options-bar".into(),
+                            scroll.clone(),
+                            Axis::Vertical,
+                        )),
+                );
             let dismiss = close.clone();
             // Everything outside the menu only closes it, so a click there
             // can't also press what's underneath (such as this very button).
@@ -229,6 +260,7 @@ impl RenderOnce for Select {
                             .on_click(move |_: &ClickEvent, _, cx| {
                                 open.update(cx, |open, cx| {
                                     *open = Some(start);
+                                    scroll.scroll_to_item(start);
                                     cx.notify();
                                 })
                             })

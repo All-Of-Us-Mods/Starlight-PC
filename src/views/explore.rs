@@ -162,6 +162,7 @@ impl ExploreView {
             fetch: Task::ready(()),
         };
         view.fetch(Duration::ZERO, cx);
+        view.fetch_trending(cx);
         view
     }
 
@@ -177,10 +178,6 @@ impl ExploreView {
     /// until the new ones arrive.
     fn fetch(&mut self, delay: Duration, cx: &mut Context<Self>) {
         let query = self.query.clone();
-        let trending = self.trending.is_empty().then(|| {
-            cx.background_executor()
-                .spawn(async { api::fetch_trending_mods() })
-        });
         self.fetch = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(delay).await;
             let result = cx
@@ -193,18 +190,7 @@ impl ExploreView {
                     }
                 })
                 .await;
-            // Along with the mods, so they don't get reordered on screen.
-            let trending = match trending {
-                Some(trending) => trending.await,
-                None => Ok(Vec::new()),
-            };
             let _ = this.update(cx, |this, cx| {
-                match trending {
-                    Ok(mods) if mods.is_empty() => {}
-                    Ok(mods) => this.trending = mods.into_iter().map(|m| m.id).collect(),
-                    // Only the order suffers.
-                    Err(e) => warn!("loading the trending mods failed: {e}"),
-                }
                 match result {
                     Ok(mods) => {
                         this.mods = Some(mods);
@@ -215,6 +201,28 @@ impl ExploreView {
                 this.arrange(cx);
             });
         });
+    }
+
+    /// Load the trending order on its own, so a slow response holds up neither
+    /// the mods nor a search.
+    fn fetch_trending(&mut self, cx: &mut Context<Self>) {
+        let trending = cx
+            .background_executor()
+            .spawn(async { api::fetch_trending_mods() });
+        cx.spawn(async move |this, cx| {
+            let trending = trending.await;
+            let _ = this.update(cx, |this, cx| match trending {
+                Ok(mods) => {
+                    this.trending = mods.into_iter().map(|m| m.id).collect();
+                    if this.sort == SortBy::Trending {
+                        this.arrange(cx);
+                    }
+                }
+                // Only the order suffers.
+                Err(e) => warn!("loading the trending mods failed: {e}"),
+            });
+        })
+        .detach();
     }
 
     /// Recompute `shown` after the mods, the sort or the filter changed.
@@ -348,6 +356,7 @@ impl Render for ExploreView {
                         this.error = None;
                         cx.notify();
                         this.fetch(Duration::ZERO, cx);
+                        this.fetch_trending(cx);
                     })),
             )
         });
