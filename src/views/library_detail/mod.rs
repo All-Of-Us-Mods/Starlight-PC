@@ -33,7 +33,7 @@ use crate::ui::file_drop;
 use crate::ui::format;
 use crate::ui::icon::AppIcon;
 use crate::ui::log_panel::LogPanel;
-use crate::ui::profile_icon::profile_icon;
+use crate::ui::profile_icon::{icon_placeholder, profile_icon};
 use crate::views::{empty_state, page_root};
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::alert::Alert;
@@ -1122,7 +1122,7 @@ impl LibraryDetailView {
                             .group("profile-icon-area")
                             .relative()
                             .flex_none()
-                            .child(profile_icon(profile, 80.0))
+                            .child(profile_icon(profile, 80.0, cx))
                             .child(
                                 // Revealed on hover; hidden, it takes no clicks.
                                 div()
@@ -1261,7 +1261,7 @@ impl LibraryDetailView {
                     let thumbnail = Avatar::new()
                         .with_size(px(32.0))
                         .rounded_md()
-                        .placeholder(Icon::new(IconName::File))
+                        .placeholder(icon_placeholder(IconName::File, cx))
                         .when_some(m.thumbnail, |this, src| this.src(src));
                     let version: AnyElement = match m.update.as_ref() {
                         Some((_, latest)) => div()

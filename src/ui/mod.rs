@@ -1,6 +1,7 @@
 pub mod file_drop;
 pub mod format;
 pub mod icon;
+pub mod image_client;
 pub mod log_language;
 pub mod log_panel;
 pub mod mod_card;

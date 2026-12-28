@@ -151,9 +151,7 @@ fn main() {
         single_instance::Instance::Primary(listener) => listener,
     };
 
-    let http = std::sync::Arc::new(
-        reqwest_client::ReqwestClient::user_agent("Starlight").expect("http client"),
-    );
+    let http = std::sync::Arc::new(ui::image_client::ImageClient::new().expect("http client"));
 
     gpui_kit::application()
         .with_assets(ui::icon::EmbeddedAssets)
@@ -221,17 +219,19 @@ fn main() {
 
             // Mounts the workspace under gpui-kit's `Root`, which also draws
             // the dialog, sheet and notification layers.
-            gpui_kit::open_window(options, cx, |window, cx| {
+            let window = gpui_kit::open_window(options, cx, |window, cx| {
                 cx.new(|cx| workspace::Workspace::new(window, cx))
+            });
+            cx.spawn(async move |_| {
+                window.await.expect("failed to open the main window");
+                // The workspace is subscribed to the bus by now, so a link we
+                // opened with reaches it exactly like one forwarded by a
+                // second instance would.
+                if let Some(url) = &deep_link_url {
+                    handle_deep_link_url(url);
+                }
             })
-            .expect("failed to open the main window");
-
-            // The workspace is already subscribed to the bus, so a link we
-            // opened with reaches it exactly like one forwarded by a second
-            // instance would.
-            if let Some(url) = &deep_link_url {
-                handle_deep_link_url(url);
-            }
+            .detach();
         });
 }
 

@@ -16,6 +16,7 @@ use rust_i18n::t;
 use super::{LibraryDetailView, LoadState};
 use crate::backend::api;
 use crate::backend::services::profile_service::{self, ProfileIconSelection};
+use crate::ui::profile_icon::icon_placeholder;
 use crate::views::empty_state;
 use gpui_kit::component::ActiveTheme;
 
@@ -350,7 +351,7 @@ fn icon_dialog_body(view: &Entity<LibraryDetailView>, cx: &App) -> AnyElement {
                                         Avatar::new()
                                             .with_size(px(36.0))
                                             .rounded_md()
-                                            .placeholder(Icon::new(IconName::File))
+                                            .placeholder(icon_placeholder(IconName::File, cx))
                                             .src(api::mod_thumbnail_url(mod_id)),
                                     )
                                     .child(div().text_sm().child(display_name)),

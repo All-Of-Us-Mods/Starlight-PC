@@ -526,7 +526,7 @@ impl LibraryView {
             .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                 cx.emit(LibraryEvent::Open(emit_id.clone()));
             }))
-            .child(profile_icon(profile, 96.0))
+            .child(profile_icon(profile, 96.0, cx))
             .child(
                 div()
                     .flex()

@@ -6,13 +6,11 @@ authors = ["yanpla"]
 license = "GPL-3.0-only"
 repository = "https://github.com/All-Of-Us-Mods/Starlight-PC"
 edition = "2024"
-rust-version = "1.92.0"
+rust-version = "1.95.0"
 
 [dependencies]
-gpui-kit = { version = "0.7", features = ["tree-sitter-markdown"] }
-# GPUI's HTTP client, bump the two together.
-reqwest_client = { package = "gpui-pre-reqwest-client", version = "=0.3.7" }
-tree-sitter = "0.26"
+gpui-kit = { version = "1.2", features = ["tree-sitter-markdown"] }
+tree-sitter = "0.27"
 tree-sitter-md = "0.5"
 rust-i18n = "4.2"
 log = "0.4"
@@ -25,6 +23,7 @@ reqwest = { version = "0.13", default-features = false, features = [
   "rustls",
 ] }
 async-broadcast = "0.7"
+blocking = "1"
 urlencoding = "2.1.3"
 zip = { version = "8", default-features = false, features = ["deflate"] }
 sha2 = "0.11"
