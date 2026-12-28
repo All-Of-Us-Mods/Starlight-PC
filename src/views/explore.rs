@@ -1,27 +1,28 @@
-use gpui_kit::*;
+use std::ops::Range;
+use std::time::Duration;
+
+use gpui::{
+    AnyElement, Axis, ClickEvent, Context, Entity, EventEmitter, Render, ScrollStrategy,
+    SharedString, Task, UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
+};
+use log::warn;
 use rust_i18n::t;
 
+use super::{GRID_GAP, centered, columns, gutter, page_header, with_width};
 use crate::backend::api::{self, ModResponse};
-use crate::ui::mod_card::{self, MOD_CARD_HEIGHT};
-use gpui_kit::component::ActiveTheme;
-use gpui_kit::component::Selectable;
-use gpui_kit::component::alert::Alert;
-use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::empty::{
-    Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant,
-};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::pagination::Pagination;
-use gpui_kit::component::{Icon, IconName};
+use crate::theme::ActiveTheme as _;
+use crate::ui::button::Button;
+use crate::ui::controls::{Alert, chip, empty_state, pulsing, segmented};
+use crate::ui::icon::IconName;
+use crate::ui::input::{Input, InputEvent, TextInput};
+use crate::ui::mod_card::{self, MOD_CARD_MIN_WIDTH};
+use crate::ui::scroll::Scrollbar;
 
-const MIN_CARD_WIDTH: f32 = 360.0;
-const MAX_GRID_COLUMNS: u32 = 4;
-const GRID_GAP: f32 = 16.0;
-const PAGE_HORIZONTAL_PADDING: f32 = 64.0;
-const PAGE_FIXED_HEIGHT: f32 = 292.0;
 /// The API can't sort or filter by mod type, so each query fetches (up to)
-/// this many mods in one request and sorts + filters + paginates client-side.
+/// this many mods in one request and sorts and filters them here.
 const FETCH_LIMIT: u32 = 500;
+/// How long typing has to pause before it searches.
+const SEARCH_DELAY: Duration = Duration::from_millis(300);
 
 #[derive(Clone, Debug)]
 pub enum ExploreEvent {
@@ -32,26 +33,41 @@ impl EventEmitter<ExploreEvent> for ExploreView {}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SortBy {
+    Trending,
     Downloads,
     Updated,
     Created,
 }
 
 impl SortBy {
-    fn label(self) -> gpui_kit::SharedString {
+    const ALL: [Self; 4] = [
+        Self::Trending,
+        Self::Downloads,
+        Self::Updated,
+        Self::Created,
+    ];
+
+    fn label(self) -> SharedString {
         match self {
+            SortBy::Trending => t!("explore.sort.trending").into(),
             SortBy::Downloads => t!("explore.sort.downloads").into(),
             SortBy::Updated => t!("explore.sort.updated").into(),
             SortBy::Created => t!("explore.sort.newest").into(),
         }
     }
 
-    fn key(self, m: &ModResponse) -> i64 {
-        match self {
+    /// Highest first. Mods that aren't trending follow by downloads.
+    fn key(self, m: &ModResponse, trending: &[String]) -> (usize, i64) {
+        let key = match self {
+            SortBy::Trending => {
+                let rank = trending.iter().rev().position(|id| *id == m.id);
+                return (rank.map_or(0, |rank| rank + 1), m.downloads as i64);
+            }
             SortBy::Downloads => m.downloads as i64,
             SortBy::Updated => m.updated_at,
             SortBy::Created => m.created_at,
-        }
+        };
+        (0, key)
     }
 }
 
@@ -64,7 +80,14 @@ enum TypeFilter {
 }
 
 impl TypeFilter {
-    fn label(self) -> gpui_kit::SharedString {
+    const ALL: [Self; 4] = [
+        Self::All,
+        Self::AllClients,
+        Self::ClientOnly,
+        Self::HostOnly,
+    ];
+
+    fn label(self) -> SharedString {
         match self {
             TypeFilter::All => t!("explore.type.all").into(),
             TypeFilter::AllClients => t!("explore.type.all_clients").into(),
@@ -95,54 +118,71 @@ impl TypeFilter {
 }
 
 pub struct ExploreView {
-    state: LoadState,
+    /// Every mod matching `query`, or `None` until the first load.
+    mods: Option<Vec<ModResponse>>,
+    /// Ids of the trending mods, best first. Empty until loaded.
+    trending: Vec<String>,
+    error: Option<String>,
+    /// `mods` after the type filter, in display order, by index.
+    shown: Vec<usize>,
     query: String,
-    page: u32,
-    page_size: u32,
     sort: SortBy,
     type_filter: TypeFilter,
-    search_input: Entity<InputState>,
-}
-
-/// `Loaded` holds the *entire* result set for the current query; sorting,
-/// type filtering and pagination all happen client-side in `render`.
-enum LoadState {
-    Loading,
-    Loaded(Vec<ModResponse>),
-    Failed(String),
+    search_input: Entity<TextInput>,
+    scroll: UniformListScrollHandle,
+    /// The latest search. Replacing it drops the older one, so a slow
+    /// response can't land after a newer one.
+    fetch: Task<()>,
 }
 
 impl ExploreView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder(t!("explore.search").to_string()));
-        cx.subscribe_in(
+            cx.new(|cx| TextInput::new(window, cx).placeholder(|| t!("explore.search")));
+        cx.subscribe(
             &search_input,
-            window,
-            |this, state, ev: &InputEvent, _window, cx| {
-                if let InputEvent::PressEnter { .. } = ev {
-                    this.submit_search(state.read(cx).value().to_string(), cx);
-                }
+            |this, _, event: &InputEvent, cx| match event {
+                InputEvent::Change => this.search(SEARCH_DELAY, cx),
+                InputEvent::Submit => this.search(Duration::ZERO, cx),
+                InputEvent::Blur => {}
             },
         )
         .detach();
 
-        let view = Self {
-            state: LoadState::Loading,
+        let mut view = Self {
+            mods: None,
+            trending: Vec::new(),
+            error: None,
+            shown: Vec::new(),
             query: String::new(),
-            page: 0,
-            page_size: 12,
-            sort: SortBy::Downloads,
+            sort: SortBy::Trending,
             type_filter: TypeFilter::All,
             search_input,
+            scroll: UniformListScrollHandle::new(),
+            fetch: Task::ready(()),
         };
-        view.fetch(cx);
+        view.fetch(Duration::ZERO, cx);
         view
     }
 
-    fn fetch(&self, cx: &mut Context<Self>) {
+    fn search(&mut self, delay: Duration, cx: &mut Context<Self>) {
+        let query = self.search_input.read(cx).value().trim().to_string();
+        if query != self.query {
+            self.query = query;
+            self.fetch(delay, cx);
+        }
+    }
+
+    /// Load the mods for the current query. The previous results stay up
+    /// until the new ones arrive.
+    fn fetch(&mut self, delay: Duration, cx: &mut Context<Self>) {
         let query = self.query.clone();
-        cx.spawn(async move |this, cx| {
+        let trending = self.trending.is_empty().then(|| {
+            cx.background_executor()
+                .spawn(async { api::fetch_trending_mods() })
+        });
+        self.fetch = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
             let result = cx
                 .background_executor()
                 .spawn(async move {
@@ -153,256 +193,202 @@ impl ExploreView {
                     }
                 })
                 .await;
+            // Along with the mods, so they don't get reordered on screen.
+            let trending = match trending {
+                Some(trending) => trending.await,
+                None => Ok(Vec::new()),
+            };
             let _ = this.update(cx, |this, cx| {
-                match result {
-                    Ok(mods) => this.state = LoadState::Loaded(mods),
-                    Err(e) => this.state = LoadState::Failed(e.to_string()),
+                match trending {
+                    Ok(mods) if mods.is_empty() => {}
+                    Ok(mods) => this.trending = mods.into_iter().map(|m| m.id).collect(),
+                    // Only the order suffers.
+                    Err(e) => warn!("loading the trending mods failed: {e}"),
                 }
-                cx.notify();
+                match result {
+                    Ok(mods) => {
+                        this.mods = Some(mods);
+                        this.error = None;
+                    }
+                    Err(e) => this.error = Some(e.to_string()),
+                }
+                this.arrange(cx);
             });
+        });
+    }
+
+    /// Recompute `shown` after the mods, the sort or the filter changed.
+    fn arrange(&mut self, cx: &mut Context<Self>) {
+        let mods = self.mods.as_deref().unwrap_or_default();
+        self.shown = (0..mods.len())
+            .filter(|&ix| self.type_filter.matches(&mods[ix]))
+            .collect();
+        self.shown
+            .sort_by_key(|&ix| std::cmp::Reverse(self.sort.key(&mods[ix], &self.trending)));
+        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        cx.notify();
+    }
+
+    fn render_rows(
+        &self,
+        rows: Range<usize>,
+        columns: usize,
+        gutter: f32,
+        cx: &mut Context<Self>,
+    ) -> Vec<impl IntoElement + use<>> {
+        let mods = self.mods.as_deref().unwrap_or_default();
+        rows.map(|row| {
+            let cards = (0..columns).map(|column| {
+                // An empty cell keeps the last row's cards in their columns.
+                let cell = div().flex_1().min_w_0();
+                let Some(&ix) = self.shown.get(row * columns + column) else {
+                    return cell;
+                };
+                let id = mods[ix].id.clone();
+                cell.child(
+                    mod_card::mod_card(format!("explore-{id}").into(), &mods[ix], cx).on_click(
+                        cx.listener(move |_, _: &ClickEvent, _, cx| {
+                            cx.emit(ExploreEvent::OpenMod(id.clone()));
+                        }),
+                    ),
+                )
+            });
+            div()
+                .flex()
+                .w_full()
+                .gap(px(GRID_GAP))
+                .px(px(gutter))
+                .pb(px(GRID_GAP))
+                .children(cards)
         })
-        .detach();
+        .collect()
     }
 
-    fn update_page_size(&mut self, page_size: u32, cx: &mut Context<Self>) {
-        if page_size == self.page_size {
-            return;
+    fn render_results(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
+        let gutter = gutter(width);
+        let columns = columns(width - 2.0 * gutter, MOD_CARD_MIN_WIDTH);
+        let theme = cx.theme();
+        if self.mods.is_none() && self.error.is_none() {
+            return div()
+                .size_full()
+                .overflow_hidden()
+                .px(px(gutter))
+                .child(pulsing(
+                    div()
+                        .grid()
+                        .grid_cols(columns as u16)
+                        .gap(px(GRID_GAP))
+                        .children((0..columns * 6).map(|_| mod_card::mod_card_skeleton(theme))),
+                ))
+                .into_any_element();
         }
-
-        // Keep the first visible mod on screen when the grid reflows.
-        let first_visible_index = self.page * self.page_size;
-        self.page_size = page_size;
-        self.page = first_visible_index / self.page_size;
-        cx.notify();
-    }
-
-    fn submit_search(&mut self, q: String, cx: &mut Context<Self>) {
-        self.query = q.trim().to_string();
-        self.page = 0;
-        self.state = LoadState::Loading;
-        cx.notify();
-        self.fetch(cx);
-    }
-
-    fn set_sort(&mut self, sort: SortBy, cx: &mut Context<Self>) {
-        self.sort = sort;
-        cx.notify();
-    }
-
-    fn set_type_filter(&mut self, filter: TypeFilter, cx: &mut Context<Self>) {
-        if filter == self.type_filter {
-            return;
+        if self.shown.is_empty() {
+            return empty_state(IconName::Search, t!("explore.no_mods"), theme).into_any_element();
         }
-        self.type_filter = filter;
-        self.page = 0;
-        cx.notify();
-    }
-
-    fn goto_page(&mut self, one_based_page: usize, cx: &mut Context<Self>) {
-        let new_page = (one_based_page.saturating_sub(1)) as u32;
-        if new_page == self.page {
-            return;
-        }
-        self.page = new_page;
-        cx.notify();
-    }
-
-    fn sort_pill(
-        &self,
-        id: &'static str,
-        sort: SortBy,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        Button::new(id)
-            .ghost()
-            .selected(self.sort == sort)
-            .label(sort.label())
-            .on_click(cx.listener(move |this, _, _window, cx| this.set_sort(sort, cx)))
-    }
-
-    fn type_pill(
-        &self,
-        id: &'static str,
-        filter: TypeFilter,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        Button::new(id)
-            .ghost()
-            .selected(self.type_filter == filter)
-            .label(filter.label())
-            .on_click(cx.listener(move |this, _, _window, cx| this.set_type_filter(filter, cx)))
-    }
-
-    fn mod_card(
-        m: &ModResponse,
-        theme: &gpui_kit::component::Theme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let id = SharedString::from(format!("explore-{}", m.id));
-        let mod_id_for_click = m.id.clone();
-        mod_card::mod_card(id, m, None, theme)
-            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                cx.emit(ExploreEvent::OpenMod(mod_id_for_click.clone()));
-            }))
+        let bar = self.scroll.0.borrow().base_handle.clone();
+        div()
+            .relative()
+            .size_full()
+            .child(
+                uniform_list(
+                    "explore-mods",
+                    self.shown.len().div_ceil(columns),
+                    cx.processor(move |this, rows, _, cx| {
+                        this.render_rows(rows, columns, gutter, cx)
+                    }),
+                )
+                .size_full()
+                .track_scroll(&self.scroll),
+            )
+            .child(Scrollbar::new("explore-bar".into(), bar, Axis::Vertical))
             .into_any_element()
     }
 }
 
 impl Render for ExploreView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme().clone();
-        let viewport_size = window.viewport_size();
-        // The sidebar is resizable, so the grid has to ask how wide it is now.
-        let sidebar_width =
-            crate::workspace::sidebar_layout_width(crate::settings::get(cx).sidebar_width);
-        let content_width =
-            (f32::from(viewport_size.width) - sidebar_width - PAGE_HORIZONTAL_PADDING)
-                .max(MIN_CARD_WIDTH);
-        let middle_height =
-            (f32::from(viewport_size.height) - PAGE_FIXED_HEIGHT).max(MOD_CARD_HEIGHT);
-        let columns = (((content_width + GRID_GAP) / (MIN_CARD_WIDTH + GRID_GAP)).floor() as u32)
-            .clamp(1, MAX_GRID_COLUMNS);
-        let rows =
-            (((middle_height + GRID_GAP) / (MOD_CARD_HEIGHT + GRID_GAP)).floor() as u32).max(1);
-        self.update_page_size(columns * rows, cx);
-
-        let body: AnyElement = match &self.state {
-            LoadState::Loading => {
-                let placeholders: Vec<AnyElement> = (0..(columns * rows))
-                    .map(|_| mod_card::mod_card_skeleton(None, &theme).into_any_element())
-                    .collect();
-                div()
-                    .grid()
-                    .grid_cols(columns as u16)
-                    .gap_4()
-                    .flex_1()
-                    .overflow_hidden()
-                    .children(placeholders)
-                    .into_any_element()
-            }
-            LoadState::Failed(e) => div()
-                .flex_1()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap_3()
-                .child(Alert::error(
-                    "explore-load-failed",
-                    t!("explore.load_failed", error = e).to_string(),
-                ))
-                .child(
-                    Button::new("explore-retry")
-                        .label(t!("common.retry"))
-                        .on_click(cx.listener(|this, _, _window, cx| {
-                            this.state = LoadState::Loading;
-                            cx.notify();
-                            this.fetch(cx);
-                        })),
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = cx.entity();
+        let sorts = segmented(
+            "sort",
+            SortBy::ALL.map(SortBy::label),
+            SortBy::ALL
+                .iter()
+                .position(|sort| *sort == self.sort)
+                .unwrap_or_default(),
+            cx,
+            move |ix, _, cx| {
+                view.update(cx, |this, cx| {
+                    this.sort = SortBy::ALL[ix];
+                    this.arrange(cx);
+                })
+            },
+        );
+        let types: Vec<_> = TypeFilter::ALL
+            .into_iter()
+            .enumerate()
+            .map(|(ix, filter)| {
+                chip(
+                    ("type", ix),
+                    filter.label(),
+                    self.type_filter == filter,
+                    cx,
+                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.type_filter = filter;
+                        this.arrange(cx);
+                    }),
                 )
-                .into_any_element(),
-            LoadState::Loaded(mods) => {
-                // The full result set is loaded — filter, sort and paginate
-                // here so ordering doesn't depend on the grid's page size.
-                let mut sorted: Vec<&ModResponse> = mods
-                    .iter()
-                    .filter(|m| self.type_filter.matches(m))
-                    .collect();
-                if sorted.is_empty() {
-                    Empty::new()
-                        .h_full()
-                        .header(
-                            EmptyHeader::new()
-                                .media(
-                                    EmptyMedia::new()
-                                        .with_variant(EmptyMediaVariant::Icon)
-                                        .child(Icon::new(IconName::Search)),
-                                )
-                                .description(EmptyDescription::new().child(t!("explore.no_mods"))),
-                        )
-                        .into_any_element()
-                } else {
-                    sorted.sort_by_key(|m| std::cmp::Reverse(self.sort.key(m)));
-                    let cards: Vec<AnyElement> = sorted
-                        .iter()
-                        .skip((self.page * self.page_size) as usize)
-                        .take(self.page_size as usize)
-                        .map(|m| Self::mod_card(m, &theme, cx))
-                        .collect();
-                    div()
-                        .grid()
-                        .grid_cols(columns as u16)
-                        .gap_4()
-                        .flex_1()
-                        .overflow_hidden()
-                        .children(cards)
-                        .into_any_element()
-                }
-            }
-        };
-
-        let current = (self.page + 1) as usize;
-        let total = match &self.state {
-            LoadState::Loaded(mods) => {
-                let shown = mods.iter().filter(|m| self.type_filter.matches(m)).count();
-                let page_size = self.page_size.max(1) as usize;
-                shown.div_ceil(page_size).max(1)
-            }
-            _ => 1,
-        };
-
-        let pagination = (total > 1).then(|| {
-            div().flex_none().flex().justify_center().child(
-                Pagination::new("explore-pagination")
-                    .current_page(current)
-                    .total_pages(total)
-                    .on_click(cx.listener(|this, page: &usize, _, cx| this.goto_page(*page, cx))),
+            })
+            .collect();
+        let error = self.error.as_ref().map(|e| {
+            Alert::error(t!("explore.load_failed", error = e)).child(
+                Button::new("explore-retry")
+                    .small()
+                    .label(t!("common.retry"))
+                    .on_click(cx.listener(|this, _, _window, cx| {
+                        this.error = None;
+                        cx.notify();
+                        this.fetch(Duration::ZERO, cx);
+                    })),
             )
         });
 
-        let controls = div()
+        div()
+            .size_full()
             .flex()
-            .items_center()
-            .gap_3()
-            .flex_none()
+            .flex_col()
+            .child(
+                centered(div())
+                    .flex()
+                    .flex_none()
+                    .flex_col()
+                    .gap(px(16.0))
+                    .pt(px(28.0))
+                    .pb(px(18.0))
+                    .child(page_header(t!("nav.explore")))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(200.0))
+                                    .child(Input::new(&self.search_input).icon(IconName::Search)),
+                            )
+                            .child(sorts),
+                    )
+                    .child(div().flex().flex_wrap().gap_2().children(types))
+                    .children(error),
+            )
             .child(
                 div()
                     .flex_1()
-                    .child(Input::new(&self.search_input).prefix(Icon::new(IconName::Search))),
+                    .min_h_0()
+                    .child(with_width(cx, |this, width, _, cx| {
+                        this.render_results(width, cx)
+                    })),
             )
-            .child(self.sort_pill("sort-downloads", SortBy::Downloads, cx))
-            .child(self.sort_pill("sort-updated", SortBy::Updated, cx))
-            .child(self.sort_pill("sort-created", SortBy::Created, cx));
-
-        let type_row = div()
-            .flex()
-            .items_center()
-            .gap_3()
-            .flex_none()
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child(t!("explore.type_label")),
-            )
-            .child(self.type_pill("type-all", TypeFilter::All, cx))
-            .child(self.type_pill("type-all-clients", TypeFilter::AllClients, cx))
-            .child(self.type_pill("type-client-only", TypeFilter::ClientOnly, cx))
-            .child(self.type_pill("type-host-only", TypeFilter::HostOnly, cx));
-
-        crate::views::page_root("explore-page", &theme)
-            .overflow_hidden()
-            .gap_4()
-            .child(
-                div()
-                    .flex_none()
-                    .text_2xl()
-                    .font_weight(FontWeight::BOLD)
-                    .child(t!("nav.explore")),
-            )
-            .child(controls)
-            .child(type_row)
-            .child(div().flex_1().overflow_hidden().child(body))
-            .children(pagination)
     }
 }

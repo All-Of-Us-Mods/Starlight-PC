@@ -1,14 +1,14 @@
 # Starlight UI translations (rust-i18n v1 format: locale comes from the
 # filename suffix, e.g. app.en.yml -> "en"). English is the source of truth;
 # other locales only need the keys they translate (missing keys fall back to
-# English). Keys are namespaced by page: nav, home, explore, library, profile,
+# English). Keys are namespaced by page: nav, explore, library, profile,
 # mod, news, lobbies, servers, settings, plus common.* shared bits.
 nav:
-  home: 首頁
   explore: 探索
   library: 資源庫
   servers: 伺服器
   lobbies: 房間
+  news: 新聞
   settings: 設定
 common:
   cancel: 取消
@@ -26,18 +26,12 @@ time:
   hours_minutes: "%{hours} 小時 %{minutes} 分鐘"
   minutes: "%{minutes} 分鐘"
   less_than_minute: "< 1 分鐘"
-home:
-  news: 新聞
-  trending: 熱門模組
 news:
-  unknown_date: 未知日期
   posted_by: "發布者：%{author}"
-  content: 內容
 explore:
   search: 搜尋模組...
   load_failed: "載入模組失敗：%{error}"
   no_mods: 未找到模組
-  type_label: 類型
   sort:
     downloads: 下載量
     updated: 最近更新
@@ -69,6 +63,7 @@ library:
   card_stats: "%{mods} 個模組 · 已遊玩 %{played} 次"
   last_launched: "上次啟動於 %{when}"
 mod:
+  links: 連結
   fallback_title: 模組
   new_profile_name: 新增設定檔名稱
   empty_profile_name: 設定檔名稱不能為空
@@ -79,11 +74,8 @@ mod:
   install_version: "安裝 v%{version}"
   downloads: "%{count} 次下載"
   updated: "更新於 %{date}"
-  type_label: "類型：%{kind}"
   about: 關於
   changelog: 更新日誌
-  links: 連結
-  licensed_under: "依 %{license} 授權"
   resolving: 正在解析相依項…
   installed: 已安裝。
   new_profile_chip: "+ 新增設定檔"
@@ -282,7 +274,6 @@ settings:
     download_urls: 下載 URL
     updates: 更新
     runner: 執行器
-    runner_desc: '透過 Steam 用戶端啟動（Steam 必須正在執行）。對於模組啟動，請將遊戲的 Steam 啟動選項設定為 WINEDLLOVERRIDES="winhttp=n,b" %command%。'
   among_us_path: Among Us 路徑
   among_us_path_desc: 包含 Among Us.exe 的資料夾。
   auto_detect: 自動偵測

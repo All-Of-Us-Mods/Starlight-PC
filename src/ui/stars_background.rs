@@ -15,15 +15,17 @@
 //! (indistinguishable from 60fps) for half the redraws. The offset derives
 //! from wall-clock elapsed time, so tick jitter never accumulates drift
 //! error. The workspace embeds pages as cached views, so a tick re-renders
-//! the window chrome but not the page underneath.
+//! the sidebar but not the page.
 
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use gpui_kit::*;
+use gpui::{
+    Bounds, Context, Hsla, IntoElement, Render, TransformationMatrix, Window, canvas, point,
+    prelude::*, px, rgb, size,
+};
 
-use crate::ui::icon::AppIcon;
-use gpui_kit::component::IconNamed;
+use super::icon::IconName;
 
 /// Minimum spacing between star centers, as a fraction of the window.
 const MIN_DIST: f32 = 0.09;
@@ -78,7 +80,7 @@ fn tile_stars() -> &'static [Star] {
                 x,
                 y,
                 size,
-                opacity: 0.06 + next() * 0.14,
+                opacity: 0.04 + next() * 0.08,
             });
         }
         stars
@@ -122,7 +124,7 @@ impl Render for StarsBackground {
         canvas(
             |_, _, _| {},
             move |bounds, _, window, cx| {
-                let path = AppIcon::Starlight.path();
+                let path = IconName::Starlight.path();
                 for star in tile_stars() {
                     for (tile_x, tile_y) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
                         let star_size = px(star.size);

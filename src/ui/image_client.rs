@@ -5,8 +5,8 @@
 use std::future::Future;
 use std::pin::Pin;
 
-use gpui_kit::http_client::http::HeaderValue;
-use gpui_kit::http_client::{AsyncBody, HttpClient, Request, Response, Url};
+use gpui::http_client::http::HeaderValue;
+use gpui::http_client::{AsyncBody, HttpClient, Request, Response, Url};
 
 use crate::backend::error::AppResult;
 use crate::backend::services::http_download;
@@ -33,7 +33,7 @@ impl HttpClient for ImageClient {
     fn send(
         &self,
         request: Request<AsyncBody>,
-    ) -> Pin<Box<dyn Future<Output = gpui_kit::Result<Response<AsyncBody>>> + Send>> {
+    ) -> Pin<Box<dyn Future<Output = gpui::Result<Response<AsyncBody>>> + Send>> {
         let client = self.0.clone();
         Box::pin(blocking::unblock(move || {
             let (head, _) = request.into_parts();

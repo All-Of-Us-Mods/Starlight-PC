@@ -1,37 +1,36 @@
-use gpui_kit::component::{
-    Disableable as _, Icon, IconName, IndexPath, Sizable as _, WindowExt,
-    alert::Alert,
-    button::{Button, ButtonVariants, Toggle, ToggleVariants as _},
-    checkbox::Checkbox,
-    input::{Input, InputState},
-    notification::Notification,
-    progress::Progress,
-    scroll::ScrollableElement as _,
-    select::{Select, SelectEvent, SelectItem, SelectState},
-    separator::Separator,
-    skeleton::Skeleton,
-    spinner::Spinner,
-    tag::Tag,
-    text::TextView,
+use gpui::{
+    AnyElement, ClickEvent, Context, Entity, EventEmitter, FontWeight, Render, Role, SharedString,
+    Task, Window, div, prelude::*, px,
 };
-use gpui_kit::*;
 use std::borrow::Cow;
 
-use crate::ui::icon::AppIcon;
 use log::warn;
 use rust_i18n::t;
 
-use crate::backend::api::{self, ModResponse, ModVersion, ModVersionInfo};
+use crate::backend::api::{self, ExternalLink, ModResponse, ModVersion};
 use crate::backend::events::{self, BackendEvent};
 use crate::backend::services::{
     bepinex_service::BepInExTargetType,
     mod_install_service::{self, InstallModInput, ResolvedDependency},
     profile_service::{self, ProfileEntry, ProfileIconSelection},
 };
+use crate::theme::{ActiveTheme as _, Theme};
+use crate::ui::button::Button;
+use crate::ui::controls::{
+    Alert, CARD_RADIUS, Severity, card, checkbox, chip, progress, pulsing, skeleton,
+};
 use crate::ui::format;
-use crate::ui::mod_card::format_count;
-use crate::views::{page_root, section_label};
-use gpui_kit::component::ActiveTheme;
+use crate::ui::icon::{Icon, IconName, Spinner};
+use crate::ui::input::{Input, TextInput};
+use crate::ui::markdown::{Document, Markdown};
+use crate::ui::mod_card;
+use crate::ui::overlay::toast;
+use crate::ui::profile_icon::mod_thumbnail;
+use crate::ui::select::Select;
+use crate::views::{muted, page, section_header};
+
+const HEADER_THUMBNAIL: f32 = 112.0;
+const SIDEBAR_WIDTH: f32 = 280.0;
 
 pub struct ModDetailView {
     state: LoadState,
@@ -58,7 +57,8 @@ enum LoadState {
 struct ModDetailData {
     mod_info: ModResponse,
     versions: Vec<ModVersion>,
-    version_info: Option<ModVersionInfo>,
+    about: Option<Document>,
+    changelog: Option<Document>,
 }
 
 struct InstallPanel {
@@ -66,34 +66,11 @@ struct InstallPanel {
     /// new-profile mode (the default), where the profile is created on install.
     selected_profile_id: Option<String>,
     selected_version: String,
-    version_select: Entity<SelectState<Vec<VersionItem>>>,
     deps: Vec<DepRow>,
     unresolved: Vec<String>,
     status: InstallStatus,
-    new_profile: Option<NewProfileInput>,
-}
-
-/// One entry of the version picker: shows `v1.2.3`, yields `1.2.3`.
-#[derive(Clone)]
-struct VersionItem {
-    version: String,
-    label: SharedString,
-}
-
-impl SelectItem for VersionItem {
-    type Value = String;
-
-    fn title(&self) -> SharedString {
-        self.label.clone()
-    }
-
-    fn value(&self) -> &String {
-        &self.version
-    }
-}
-
-struct NewProfileInput {
-    name_input: Entity<InputState>,
+    /// The name for the profile to create, in new-profile mode.
+    new_profile: Option<Entity<TextInput>>,
 }
 
 struct DepRow {
@@ -129,6 +106,11 @@ impl ModDetailView {
             let result = cx
                 .background_executor()
                 .spawn(async move {
+                    let parse = |source: Option<&str>| {
+                        source
+                            .filter(|source| !source.trim().is_empty())
+                            .map(Document::parse)
+                    };
                     let mod_info = api::fetch_mod(&id)?;
                     let versions = api::fetch_mod_versions(&id).unwrap_or_default();
                     let version_info = versions.first().and_then(|version| {
@@ -137,9 +119,17 @@ impl ModDetailView {
                     let profiles = profile_service::get_profiles().unwrap_or_default();
                     Ok::<(ModDetailData, Vec<ProfileEntry>), crate::backend::error::AppError>((
                         ModDetailData {
+                            about: parse(mod_info.long_description.as_deref()),
+                            // Written as release notes, where every line
+                            // break counts.
+                            changelog: parse(
+                                version_info
+                                    .and_then(|info| info.changelog)
+                                    .map(|text| text.replace('\n', "  \n"))
+                                    .as_deref(),
+                            ),
                             mod_info,
                             versions,
-                            version_info,
                         },
                         profiles,
                     ))
@@ -185,14 +175,6 @@ impl ModDetailView {
         });
     }
 
-    /// Title shown in the app title bar — the mod name once loaded.
-    pub fn title(&self) -> SharedString {
-        match &self.state {
-            LoadState::Loaded(data) => data.mod_info.name.clone().into(),
-            _ => t!("mod.fallback_title").into(),
-        }
-    }
-
     fn open_install_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let LoadState::Loaded(data) = &self.state else {
             return;
@@ -205,43 +187,13 @@ impl ModDetailView {
         // Default to a fresh profile named after the mod, so mods stay isolated
         // from each other unless the user deliberately picks an existing profile.
         let default_name = unique_profile_name(&data.mod_info.name, &self.profiles);
-        let items: Vec<VersionItem> = data
-            .versions
-            .iter()
-            .map(|v| VersionItem {
-                version: v.version.clone(),
-                label: format!("v{}", v.version).into(),
-            })
-            .collect();
-        let version_select =
-            cx.new(|cx| SelectState::new(items, Some(IndexPath::default()), window, cx));
-        cx.subscribe_in(
-            &version_select,
-            window,
-            |this, _, event: &SelectEvent<Vec<VersionItem>>, _window, cx| {
-                if let SelectEvent::Confirm(Some(version)) = event {
-                    this.select_version(version.clone(), cx);
-                }
-            },
-        )
-        .detach();
-        // The open menu lives in this (cached) page, so it has to re-render
-        // when the picker's own state changes.
-        cx.observe(&version_select, |_, _, cx| cx.notify()).detach();
         self.install = Some(InstallPanel {
             selected_profile_id: None,
             selected_version: latest_version.clone(),
-            version_select,
             deps: Vec::new(),
             unresolved: Vec::new(),
             status: InstallStatus::Resolving,
-            new_profile: Some(NewProfileInput {
-                name_input: cx.new(|cx| {
-                    InputState::new(window, cx)
-                        .placeholder(t!("mod.new_profile_name").to_string())
-                        .default_value(default_name)
-                }),
-            }),
+            new_profile: Some(new_profile_input(default_name, window, cx)),
         });
         cx.notify();
         self.resolve_for_selected_version(mod_id, latest_version, cx);
@@ -342,13 +294,7 @@ impl ModDetailView {
         };
         panel.selected_profile_id = None;
         if panel.new_profile.is_none() {
-            panel.new_profile = Some(NewProfileInput {
-                name_input: cx.new(|cx| {
-                    InputState::new(window, cx)
-                        .placeholder(t!("mod.new_profile_name").to_string())
-                        .default_value(default_name)
-                }),
-            });
+            panel.new_profile = Some(new_profile_input(default_name, window, cx));
         }
         // A new profile starts empty, so nothing is already installed.
         refresh_dep_rows(&mut panel.deps, None);
@@ -383,7 +329,7 @@ impl ModDetailView {
         cx.notify();
     }
 
-    fn run_install(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn run_install(&mut self, cx: &mut Context<Self>) {
         let Some(panel) = self.install.as_ref() else {
             return;
         };
@@ -391,21 +337,15 @@ impl ModDetailView {
         let new_profile_name = match (&panel.selected_profile_id, &panel.new_profile) {
             (Some(_), _) => None,
             (None, Some(np)) => {
-                let name = np.name_input.read(cx).value().trim().to_string();
+                let name = np.read(cx).value().trim().to_string();
                 if name.is_empty() {
-                    window.push_notification(
-                        Notification::warning(t!("mod.empty_profile_name").to_string()),
-                        cx,
-                    );
+                    toast(Severity::Warning, t!("mod.empty_profile_name"), cx);
                     return;
                 }
                 Some(name)
             }
             (None, None) => {
-                window.push_notification(
-                    Notification::warning(t!("mod.pick_profile").to_string()),
-                    cx,
-                );
+                toast(Severity::Warning, t!("mod.pick_profile"), cx);
                 return;
             }
         };
@@ -616,8 +556,16 @@ fn dep_row_for(r: ResolvedDependency, profile: Option<&ProfileEntry>) -> DepRow 
     }
 }
 
-fn chip(text: String) -> impl IntoElement {
-    Tag::new().child(text)
+fn new_profile_input(
+    name: String,
+    window: &mut Window,
+    cx: &mut Context<ModDetailView>,
+) -> Entity<TextInput> {
+    cx.new(|cx| {
+        TextInput::new(window, cx)
+            .placeholder(|| t!("mod.new_profile_name"))
+            .with_value(name)
+    })
 }
 
 fn link_icon(link_type: &str) -> IconName {
@@ -629,450 +577,456 @@ fn link_icon(link_type: &str) -> IconName {
     }
 }
 
-/// A mod's external link as a clickable button — icon by link kind, the kind
-/// as the label (capitalized), opening the URL in the browser.
-fn link_button(ix: usize, link: &crate::backend::api::ExternalLink) -> impl IntoElement {
+/// A mod's external link: icon by link kind, the kind as the label
+/// (capitalized), opening the URL in the browser.
+fn link_row(ix: usize, link: &ExternalLink, theme: &Theme) -> impl IntoElement + use<> {
     let mut label = link.link_type.clone();
     if let Some(first) = label.get_mut(..1) {
         first.make_ascii_uppercase();
     }
     let url = link.url.clone();
-    Button::new(SharedString::from(format!("mod-link-{ix}")))
-        .icon(Icon::new(link_icon(&link.link_type)))
-        .label(label)
-        .on_click(move |_, _, cx| cx.open_url(&url))
+    let (ring, fg) = (theme.ring, theme.foreground);
+    div()
+        .id(("mod-link", ix))
+        .role(Role::Link)
+        .aria_label(label.clone())
+        .tab_index(0)
+        .flex()
+        .items_center()
+        .gap_2()
+        .h(px(30.0))
+        .rounded_md()
+        .border_1()
+        .border_color(gpui::transparent_black())
+        .cursor_pointer()
+        .text_color(theme.muted_foreground)
+        .hover(move |s| s.text_color(fg))
+        .focus_visible(move |s| s.border_color(ring))
+        .child(Icon::new(link_icon(&link.link_type)))
+        .child(div().flex_1().child(label))
+        .child(Icon::new(IconName::ExternalLink).size(13.0))
+        .on_click(move |_: &ClickEvent, _, cx| cx.open_url(&url))
+}
+
+/// The panel beside the description: links and the small print.
+fn render_sidebar(m: &ModResponse, theme: &Theme) -> impl IntoElement + use<> {
+    let section = |title: Cow<'static, str>| {
+        div().flex().flex_col().gap_2().p_5().child(
+            div()
+                .text_size(px(14.0))
+                .font_weight(FontWeight::BOLD)
+                .child(title.into_owned()),
+        )
+    };
+    let row = |label: Cow<'static, str>, value: String| {
+        div()
+            .flex()
+            .justify_between()
+            .gap_3()
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(theme.muted_foreground)
+                    .child(label.into_owned()),
+            )
+            .child(div().min_w_0().truncate().child(value))
+    };
+    let links = m.links.as_deref().unwrap_or_default();
+    card(theme)
+        .flex_none()
+        .w(px(SIDEBAR_WIDTH))
+        .children((!links.is_empty()).then(|| {
+            section(t!("mod.links"))
+                .gap_0()
+                .border_b_1()
+                .border_color(theme.border)
+                .children(
+                    links
+                        .iter()
+                        .enumerate()
+                        .map(|(ix, link)| link_row(ix, link, theme)),
+                )
+        }))
+        .child(
+            section(t!("mod.details"))
+                .child(row(t!("mod.creator"), m.author.clone()))
+                .children(
+                    m.license
+                        .clone()
+                        .map(|license| row(t!("mod.license"), license)),
+                )
+                .child(row(t!("mod.last_updated"), format::date_ms(m.updated_at)))
+                .child(row(t!("mod.created"), format::date_ms(m.created_at))),
+        )
+}
+
+impl ModDetailView {
+    fn render_header(
+        &self,
+        data: &ModDetailData,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let m = &data.mod_info;
+        let install = data.versions.first().map(|latest| {
+            Button::new("install-mod")
+                .primary()
+                .large()
+                .icon(IconName::Download)
+                .label(t!("mod.install_version", version = latest.version))
+                .disabled(self.install.is_some())
+                .on_click(cx.listener(|this, _, window, cx| this.open_install_panel(window, cx)))
+        });
+        div()
+            .flex()
+            .flex_none()
+            .flex_wrap()
+            .items_start()
+            .gap_5()
+            .child(mod_thumbnail(&m.id, HEADER_THUMBNAIL, cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(280.0))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(30.0))
+                            .line_height(px(38.0))
+                            .font_weight(FontWeight::BOLD)
+                            .child(m.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_color(theme.foreground.opacity(0.8))
+                            .child(m.description.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_x_4()
+                            .gap_y_1()
+                            .pt_2()
+                            .child(mod_card::stats(m, theme).gap_x_4())
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(6.0))
+                                    .children(mod_card::tags(m, theme)),
+                            ),
+                    ),
+            )
+            .children(install)
+    }
 }
 
 impl Render for ModDetailView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        let content = div().flex().flex_col().w_full().gap(px(28.0));
 
-        let body: AnyElement = match &self.state {
-            LoadState::Loading => div()
-                .flex()
-                .flex_col()
-                .gap_6()
-                .child(
-                    div()
-                        .flex()
-                        .justify_center()
-                        .child(Skeleton::new().w(px(176.0)).h(px(176.0)).rounded_lg()),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .gap_2()
-                        .child(Skeleton::new().w(px(220.0)).h(px(28.0)).rounded_md())
-                        .child(Skeleton::new().w(px(120.0)).h_4().rounded_md()),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(Skeleton::new().w_full().h_3().rounded_md())
-                        .child(Skeleton::new().w_full().h_3().rounded_md())
-                        .child(Skeleton::new().w_5_6().h_3().rounded_md())
-                        .child(Skeleton::new().w_3_4().h_3().rounded_md()),
-                )
-                .into_any_element(),
-            LoadState::Failed(e) => Alert::error(
-                "mod-load-failed",
-                t!("common.failed", error = e).to_string(),
-            )
-            .into_any_element(),
-            LoadState::Loaded(data) => {
-                let m = &data.mod_info;
-                let latest_version_label = data
-                    .versions
-                    .first()
-                    .map(|v| v.version.clone())
-                    .unwrap_or_else(|| "—".to_string());
-                let install_button = Button::new("install-mod")
-                    .primary()
-                    .icon(Icon::new(AppIcon::Download))
-                    .label(t!("mod.install_version", version = latest_version_label))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        if this.install.is_some() {
-                            this.close_install_panel(cx);
-                        } else {
-                            this.open_install_panel(window, cx);
-                        }
-                    }));
-
-                let install_panel = self
-                    .install
-                    .as_ref()
-                    .map(|panel| render_install_panel(panel, &self.profiles, &theme, cx));
-
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_6()
-                    .child(
-                        div().flex().justify_center().child(
-                            img(api::mod_thumbnail_url(&m.id))
-                                .w(px(176.0))
-                                .h(px(176.0))
-                                .object_fit(ObjectFit::Contain)
-                                .rounded_lg()
-                                .bg(theme.accent)
-                                .border_1()
-                                .border_color(theme.border),
-                        ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_2xl()
-                                    .font_weight(FontWeight::BOLD)
-                                    .child(m.name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(theme.muted_foreground)
-                                    .child(t!("common.by_author", author = m.author).to_string()),
-                            ),
-                    )
-                    .child(div().flex().justify_center().child(install_button))
-                    .children(install_panel)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .justify_center()
-                            .text_sm()
-                            .gap_4()
-                            .text_color(theme.muted_foreground)
-                            .child(
-                                t!("mod.downloads", count = format_count(m.downloads)).to_string(),
-                            )
-                            .child(
-                                t!("mod.updated", date = format::date_ms(m.updated_at)).to_string(),
-                            )
-                            .children(
-                                m.mod_type
-                                    .clone()
-                                    .map(|t| t!("mod.type_label", kind = t).to_string()),
-                            ),
-                    )
-                    .children(m.tags.clone().filter(|tags| !tags.is_empty()).map(|tags| {
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .justify_center()
-                            .gap_2()
-                            .children(tags.into_iter().map(chip))
-                    }))
-                    .child(
-                        div()
-                            .text_sm()
-                            .line_height(px(22.0))
-                            .text_color(theme.muted_foreground)
-                            .child(m.description.clone()),
-                    )
-                    .child(Separator::horizontal())
-                    .children(m.long_description.clone().map(|description| {
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(section_label(t!("mod.about"), &theme))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .line_height(px(22.0))
-                                    .text_color(theme.foreground)
-                                    .child(TextView::markdown("mod-long-description", description)),
-                            )
-                    }))
-                    .children(data.version_info.as_ref().and_then(|version| {
-                        version.changelog.as_ref().map(|changelog| {
+        let data = match &self.state {
+            LoadState::Loading => {
+                return page("mod-detail-page").child(pulsing(
+                    content
+                        .child(
                             div()
                                 .flex()
-                                .flex_col()
-                                .gap_2()
-                                .rounded_lg()
-                                .bg(theme.accent)
-                                .p_3()
-                                .child(section_label(t!("mod.changelog"), &theme))
+                                .gap_6()
                                 .child(
-                                    div().text_sm().line_height(px(22.0)).child(
-                                        TextView::markdown("mod-changelog", changelog.clone()),
-                                    ),
+                                    skeleton(&theme)
+                                        .size(px(HEADER_THUMBNAIL))
+                                        .rounded(px(CARD_RADIUS)),
                                 )
-                        })
-                    }))
-                    .children(
-                        m.links
-                            .clone()
-                            .filter(|links| !links.is_empty())
-                            .map(|links| {
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_2()
-                                    .child(section_label(t!("mod.links"), &theme))
-                                    .child(
-                                        div().flex().flex_wrap().gap_2().children(
-                                            links
-                                                .iter()
-                                                .enumerate()
-                                                .map(|(ix, link)| link_button(ix, link)),
-                                        ),
-                                    )
-                            }),
-                    )
-                    .children(m.license.clone().map(|license| {
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(t!("mod.licensed_under", license = license).to_string())
-                    }))
-                    .into_any_element()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_3()
+                                        .child(skeleton(&theme).w_1_2().h(px(28.0)))
+                                        .child(skeleton(&theme).w_1_4().h(px(12.0)))
+                                        .child(skeleton(&theme).w_5_6().h(px(12.0)))
+                                        .child(skeleton(&theme).mt_4().w(px(170.0)).h(px(16.0))),
+                                ),
+                        )
+                        .child(
+                            skeleton(&theme)
+                                .w_full()
+                                .h(px(240.0))
+                                .rounded(px(CARD_RADIUS)),
+                        ),
+                ));
             }
+            LoadState::Failed(e) => {
+                return page("mod-detail-page")
+                    .child(content.child(Alert::error(t!("common.failed", error = e))));
+            }
+            LoadState::Loaded(data) => data,
         };
 
-        page_root("mod-detail-page", &theme)
-            .gap_4()
-            .overflow_y_scrollbar()
-            .child(body)
+        let header = self.render_header(data, &theme, cx);
+        let versions = data.versions.iter().map(|v| v.version.clone()).collect();
+        let install_panel = self
+            .install
+            .as_ref()
+            .map(|panel| render_install_panel(panel, versions, &self.profiles, &theme, cx));
+        page("mod-detail-page").child(
+            content.child(header).children(install_panel).child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_start()
+                    .gap_6()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(420.0))
+                            .flex()
+                            .flex_col()
+                            .gap_6()
+                            .children(data.about.as_ref().map(|about| {
+                                prose(t!("mod.about"), Markdown::new("mod-about", about), &theme)
+                            }))
+                            .children(data.changelog.as_ref().map(|changelog| {
+                                prose(
+                                    t!("mod.changelog"),
+                                    Markdown::new("mod-changelog", changelog),
+                                    &theme,
+                                )
+                            })),
+                    )
+                    .child(render_sidebar(&data.mod_info, &theme)),
+            ),
+        )
     }
+}
+
+fn prose(title: Cow<'static, str>, text: Markdown, theme: &Theme) -> impl IntoElement + use<> {
+    card(theme)
+        .flex()
+        .flex_col()
+        .gap_4()
+        .p_6()
+        .child(section_header(title))
+        .child(text)
+}
+
+fn render_install_status(
+    status: &InstallStatus,
+    theme: &Theme,
+    cx: &mut Context<ModDetailView>,
+) -> Option<AnyElement> {
+    Some(match status {
+        InstallStatus::Ready => return None,
+        InstallStatus::Resolving => div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .text_color(theme.muted_foreground)
+            .child(Spinner::new(14.0))
+            .child(muted(t!("mod.resolving"), theme))
+            .into_any_element(),
+        InstallStatus::Installing {
+            message,
+            progress: percent,
+        } => div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(muted(message.clone(), theme))
+            .child(progress("install-progress", Some(*percent), theme))
+            .into_any_element(),
+        InstallStatus::Done => {
+            Alert::new(Severity::Success, t!("mod.installed")).into_any_element()
+        }
+        InstallStatus::Failed(e) => Alert::error(t!("common.failed", error = e))
+            .child(
+                // Re-resolve from scratch: a failed install can leave the
+                // panel's dependency state half-updated.
+                Button::new("install-retry")
+                    .small()
+                    .label(t!("common.retry"))
+                    .on_click(cx.listener(|this, _, _window, cx| this.retry_install_resolve(cx))),
+            )
+            .into_any_element(),
+    })
+}
+
+fn render_dependency(
+    row: &DepRow,
+    busy: bool,
+    theme: &Theme,
+    cx: &Context<ModDetailView>,
+) -> impl IntoElement + use<> {
+    let optional = if row.dependency_type.eq_ignore_ascii_case("optional") {
+        t!("mod.optional")
+    } else {
+        Cow::Borrowed("")
+    };
+    let label = t!(
+        "mod.dep_label",
+        name = row.mod_name,
+        version = row.resolved_version,
+        optional = optional,
+    );
+    let constraint = if row.constraint.is_empty() {
+        "*"
+    } else {
+        &row.constraint
+    };
+    let mut detail = t!("mod.dep_detail", id = row.mod_id, constraint = constraint);
+    if row.already_installed {
+        detail = t!("mod.dep_already_installed", detail = detail);
+    }
+    let (mod_id, view) = (row.mod_id.clone(), cx.entity());
+    div()
+        .flex()
+        .flex_col()
+        .child(div().flex().child(checkbox(
+            SharedString::from(format!("dep-{mod_id}")),
+            label,
+            row.checked,
+            row.already_installed || busy,
+            cx,
+            move |checked, _, cx| view.update(cx, |this, cx| this.toggle_dep(&mod_id, checked, cx)),
+        )))
+        .child(muted(detail, theme).pl(px(27.0)))
 }
 
 fn render_install_panel(
     panel: &InstallPanel,
+    versions: Vec<String>,
     profiles: &[ProfileEntry],
-    theme: &gpui_kit::component::Theme,
+    theme: &Theme,
     cx: &mut Context<ModDetailView>,
 ) -> AnyElement {
-    let status_row = match &panel.status {
-        InstallStatus::Resolving => Some(
-            div()
-                .flex()
-                .items_center()
-                .gap_1()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child(Spinner::new().xsmall())
-                .child(t!("mod.resolving").to_string())
-                .into_any_element(),
-        ),
-        InstallStatus::Installing { message, progress } => Some(
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(message.clone()),
-                )
-                .child(Progress::new("install-progress").value(*progress))
-                .into_any_element(),
-        ),
-        InstallStatus::Done => Some(
-            Alert::success("install-done", t!("mod.installed").to_string())
-                .small()
-                .into_any_element(),
-        ),
-        InstallStatus::Failed(e) => Some(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(
-                    Alert::error("install-failed", t!("common.failed", error = e).to_string())
-                        .small()
-                        .flex_1(),
-                )
-                .child(
-                    // Re-resolve from scratch — a failed install can leave the
-                    // panel's dependency state half-updated.
-                    Button::new("install-retry")
-                        .label(t!("common.retry"))
-                        .on_click(
-                            cx.listener(|this, _, _window, cx| this.retry_install_resolve(cx)),
-                        ),
-                )
-                .into_any_element(),
-        ),
-        InstallStatus::Ready => None,
-    };
-
     let busy = matches!(
         panel.status,
         InstallStatus::Installing { .. } | InstallStatus::Resolving
     );
+    let field = |label: SharedString| {
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(div().font_weight(FontWeight::MEDIUM).child(label))
+    };
 
-    let profile_rows = profiles.iter().map(|p| {
-        let selected = panel.selected_profile_id.as_deref() == Some(p.id.as_str());
-        let id = p.id.clone();
-        Toggle::new(SharedString::from(format!("install-profile-{}", p.id)))
-            .outline()
-            .label(p.name.clone())
-            .checked(selected)
-            .on_click(cx.listener(move |this, _: &bool, _window, cx| {
-                this.select_profile(id.clone(), cx);
-            }))
-            .into_any_element()
-    });
-    let new_selected = panel.selected_profile_id.is_none();
-    let new_profile_chip = Toggle::new("install-profile-new")
-        .outline()
-        .label(t!("mod.new_profile_chip"))
-        .checked(new_selected)
-        .on_click(cx.listener(|this, _: &bool, window, cx| {
-            this.select_new_profile(window, cx);
-        }))
-        .into_any_element();
-    // New profile first — it's the default.
-    let profile_chips: Vec<AnyElement> = std::iter::once(new_profile_chip)
-        .chain(profile_rows)
+    // New profile first: it's the default.
+    let new_profile_chip = chip(
+        "install-profile-new",
+        t!("mod.new_profile_chip"),
+        panel.selected_profile_id.is_none(),
+        cx,
+        cx.listener(|this, _, window, cx| this.select_new_profile(window, cx)),
+    );
+    let profile_chips: Vec<_> = profiles
+        .iter()
+        .enumerate()
+        .map(|(ix, p)| {
+            let id = p.id.clone();
+            chip(
+                ("install-profile", ix),
+                p.name.clone(),
+                panel.selected_profile_id.as_ref() == Some(&p.id),
+                cx,
+                cx.listener(move |this, _, _window, cx| this.select_profile(id.clone(), cx)),
+            )
+        })
         .collect();
-
     // The profile is created when Install runs, so this is just its name.
-    let new_profile_row = panel.new_profile.as_ref().map(|np| {
-        div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(Input::new(&np.name_input).w(px(220.0)).disabled(busy))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(t!("mod.created_on_install").to_string()),
-            )
-    });
-
-    let dep_rows = panel.deps.iter().map(|row| {
-        let optional_suffix = if row.dependency_type.eq_ignore_ascii_case("optional") {
-            t!("mod.optional").to_string()
-        } else {
-            String::new()
-        };
-        let label = t!(
-            "mod.dep_label",
-            name = row.mod_name,
-            version = row.resolved_version,
-            optional = optional_suffix,
-        )
-        .to_string();
-        let detail = t!(
-            "mod.dep_detail",
-            id = row.mod_id,
-            constraint = if row.constraint.is_empty() {
-                Cow::Borrowed("*")
-            } else {
-                Cow::Owned(row.constraint.clone())
-            },
-        )
-        .to_string();
-        let already = row.already_installed;
-        let mod_id = row.mod_id.clone();
+    let new_profile = panel.new_profile.as_ref().map(|name| {
         div()
             .flex()
             .flex_col()
             .gap_1()
             .child(
-                Checkbox::new(SharedString::from(format!("dep-{mod_id}")))
-                    .checked(row.checked)
-                    .label(label)
-                    .disabled(already || busy)
-                    .on_click(cx.listener(move |this, checked: &bool, _window, cx| {
-                        this.toggle_dep(&mod_id, *checked, cx);
-                    })),
-            )
-            .child(
                 div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .pl_6()
-                    .child(if already {
-                        t!("mod.dep_already_installed", detail = detail).to_string()
-                    } else {
-                        detail
-                    }),
+                    .max_w(px(320.0))
+                    .child(Input::new(name).disabled(busy)),
             )
+            .child(muted(t!("mod.created_on_install"), theme))
     });
 
-    let close_btn = Button::new("install-close")
-        .ghost()
-        .label(t!("common.close"))
-        .on_click(cx.listener(|this, _, _window, cx| {
-            this.close_install_panel(cx);
-        }));
-    let install_btn = Button::new("install-confirm")
-        .primary()
-        .icon(Icon::new(AppIcon::Download))
-        .label(t!("mod.install"))
-        .disabled(busy || (panel.selected_profile_id.is_none() && panel.new_profile.is_none()))
-        .on_click(cx.listener(|this, _, window, cx| {
-            this.run_install(window, cx);
-        }));
+    let selected = versions.iter().position(|v| *v == panel.selected_version);
+    let labels = versions.iter().map(|v| format!("v{v}").into()).collect();
+    let view = cx.entity();
+    let version = Select::new(
+        "install-version",
+        t!("mod.version"),
+        labels,
+        selected,
+        move |ix, _, cx| view.update(cx, |this, cx| this.select_version(versions[ix].clone(), cx)),
+    )
+    .disabled(matches!(panel.status, InstallStatus::Installing { .. }));
 
-    div()
+    let dependencies: Vec<_> = panel
+        .deps
+        .iter()
+        .map(|row| render_dependency(row, busy, theme, cx))
+        .collect();
+    let unresolved = (!panel.unresolved.is_empty()).then(|| {
+        Alert::new(
+            Severity::Warning,
+            t!(
+                "mod.unresolved",
+                count = panel.unresolved.len(),
+                list = panel.unresolved.join(", "),
+            ),
+        )
+    });
+
+    card(theme)
         .flex()
         .flex_col()
-        .gap_4()
-        .p_4()
-        .rounded_lg()
-        .border_1()
-        .border_color(theme.border)
-        .bg(theme.accent)
-        .child(section_label(t!("mod.install_into"), theme))
-        .child(div().flex().flex_wrap().gap_2().children(profile_chips))
-        .children(new_profile_row)
-        .child(section_label(t!("mod.version"), theme))
+        .gap_5()
+        .p_5()
         .child(
-            Select::new(&panel.version_select)
-                .accessibility_label(t!("mod.version"))
-                .w(px(220.0)),
+            field(t!("mod.install_into").into())
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(new_profile_chip)
+                        .children(profile_chips),
+                )
+                .children(new_profile),
         )
-        .children(if panel.deps.is_empty() {
-            None
-        } else {
-            Some(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(section_label(t!("mod.dependencies"), theme))
-                    .children(dep_rows),
-            )
+        .child(field(t!("mod.version").into()).child(version))
+        .when(!dependencies.is_empty(), |el| {
+            el.child(field(t!("mod.dependencies").into()).children(dependencies))
         })
-        .children(if panel.unresolved.is_empty() {
-            None
-        } else {
-            Some(
-                div().text_xs().text_color(theme.muted_foreground).child(
-                    t!(
-                        "mod.unresolved",
-                        count = panel.unresolved.len(),
-                        list = panel.unresolved.join(", "),
-                    )
-                    .to_string(),
-                ),
-            )
-        })
-        .children(status_row)
+        .children(unresolved)
+        .children(render_install_status(&panel.status, theme, cx))
         .child(
             div()
                 .flex()
                 .justify_end()
                 .gap_2()
-                .child(close_btn)
-                .child(install_btn),
+                .child(
+                    Button::new("install-close")
+                        .ghost()
+                        .label(t!("common.close"))
+                        .on_click(cx.listener(|this, _, _window, cx| this.close_install_panel(cx))),
+                )
+                .child(
+                    Button::new("install-confirm")
+                        .primary()
+                        .icon(IconName::Download)
+                        .label(t!("mod.install"))
+                        .disabled(
+                            busy || (panel.selected_profile_id.is_none()
+                                && panel.new_profile.is_none()),
+                        )
+                        .on_click(cx.listener(|this, _, _window, cx| this.run_install(cx))),
+                ),
         )
         .into_any_element()
 }

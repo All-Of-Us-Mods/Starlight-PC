@@ -1,14 +1,14 @@
 # Starlight UI translations (rust-i18n v1 format: locale comes from the
 # filename suffix, e.g. app.en.yml -> "en"). English is the source of truth;
 # other locales only need the keys they translate (missing keys fall back to
-# English). Keys are namespaced by page: nav, home, explore, library, profile,
+# English). Keys are namespaced by page: nav, explore, library, profile,
 # mod, news, lobbies, servers, settings, plus common.* shared bits.
 nav:
-  home: الرئيسية
   explore: استكشاف
   library: المكتبة
   servers: الخوادم
   lobbies: الغرف
+  news: الأخبار
   settings: الإعدادات
 
 common:
@@ -29,20 +29,13 @@ time:
   minutes: "%{minutes}د"
   less_than_minute: "< دقيقة واحدة"
 
-home:
-  news: الأخبار
-  trending: التعديلات الرائجة
-
 news:
-  unknown_date: تاريخ غير معروف
   posted_by: "نشر بواسطة %{author}"
-  content: المحتوى
 
 explore:
   search: البحث عن تعديلات...
   load_failed: "فشل تحميل التعديلات: %{error}"
   no_mods: لم يتم العثور على تعديلات.
-  type_label: النوع
   sort:
     downloads: التنزيلات
     updated: المحدّثة مؤخراً
@@ -76,6 +69,7 @@ library:
   last_launched: "آخر تشغيل %{when}"
 
 mod:
+  links: الروابط
   fallback_title: تعديل
   new_profile_name: اسم الملف الشخصي الجديد
   empty_profile_name: لا يمكن أن يكون اسم الملف الشخصي فارغاً
@@ -86,11 +80,8 @@ mod:
   install_version: "تثبيت v%{version}"
   downloads: "%{count} تنزيلات"
   updated: "تم التحديث %{date}"
-  type_label: "النوع: %{kind}"
   about: حول
   changelog: سجل التغييرات
-  links: الروابط
-  licensed_under: "مرخّص بموجب %{license}"
   resolving: جارٍ حلّ الاعتماديات...
   installed: تم التثبيت.
   new_profile_chip: + ملف شخصي جديد
@@ -297,7 +288,6 @@ settings:
     cache: ذاكرة التخزين المؤقت
     download_urls: عناوين التنزيل
     runner: المشغّل
-    runner_desc: 'يتم تشغيل Steam عبر عميل Steam (يجب أن يكون Steam قيد التشغيل). وللتشغيل مع التعديلات، اضبط خيارات تشغيل Steam الخاصة باللعبة على WINEDLLOVERRIDES="winhttp=n,b" %command%.'
 
   among_us_path: مسار Among Us
   among_us_path_desc: المجلد الذي يحتوي على Among Us.exe.

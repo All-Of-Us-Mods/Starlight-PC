@@ -1,14 +1,14 @@
 # Starlight UI translations (rust-i18n v1 format: locale comes from the
 # filename suffix, e.g. app.en.yml -> "en"). English is the source of truth;
 # other locales only need the keys they translate (missing keys fall back to
-# English). Keys are namespaced by page: nav, home, explore, library, profile,
+# English). Keys are namespaced by page: nav, explore, library, profile,
 # mod, news, lobbies, servers, settings, plus common.* shared bits.
 nav:
-  home: 首页
   explore: 发现
   library: 资源库
   servers: 服务器
   lobbies: 房间
+  news: 新闻
   settings: 设置
 common:
   cancel: 取消
@@ -26,18 +26,12 @@ time:
   hours_minutes: '%{hours}时 %{minutes}分'
   minutes: '%{minutes} 分钟'
   less_than_minute: < 1 分钟
-home:
-  news: 新闻
-  trending: 热门模组
 news:
-  unknown_date: 未知数据
   posted_by: 发布者：%{author}
-  content: 内容
 explore:
   search: 搜索模组...
   load_failed: 加载模组失败：%{error}
   no_mods: 未发现模组
-  type_label: 类型
   sort:
     downloads: 下载量
     updated: 最近更新
@@ -69,6 +63,7 @@ library:
   card_stats: '%{mods} 个模组 · %{played} 个已游玩项'
   last_launched: 上次启动时间：%{when}
 mod:
+  links: 链接
   fallback_title: 模组
   new_profile_name: 新建配置文件名称
   empty_profile_name: 配置文件名称不能为空
@@ -79,11 +74,8 @@ mod:
   install_version: 下载 v%{version} 版本
   downloads: '%{count} 个下载'
   updated: 更新于 %{date}
-  type_label: 类型：%{kind}
   about: 关于
   changelog: 更新日志
-  links: 链接
-  licensed_under: 基于 %{license} 协议
   resolving: 正在处理依赖项…
   installed: 已安装
   new_profile_chip: 添加新配置文件
@@ -282,7 +274,6 @@ settings:
     download_urls: 下载 URL
     updates: 更新
     runner: 启动器
-    runner_desc: 通过 Steam 客户端启动（Steam 必须运行）。对于模组启动，请将游戏的 Steam 启动选项设置为 WINEDLLOVERRIDES="winhttp=n,b" %command%。
   among_us_path: Among Us 路径
   among_us_path_desc: 包含 Among Us.exe 的文件夹。
   auto_detect: 自动检测

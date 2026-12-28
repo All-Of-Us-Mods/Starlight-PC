@@ -1,42 +1,41 @@
+//! The settings page: every page of settings is described as data (see
+//! [`Page`]), so the search box can filter across all of them.
+
 mod installations;
 
-use std::rc::Rc;
-
-use gpui_kit::component::{
-    AxisExt as _, Icon, IconName, Sizable as _, WindowExt,
-    button::{Button, ButtonVariants},
-    input::{Input, InputEvent, InputState},
-    link::Link,
-    notification::Notification,
-    progress::Progress,
-    scroll::ScrollableElement as _,
-    setting::{SettingField, SettingGroup, SettingItem, SettingPage, Settings},
-    tag::Tag,
+use gpui::{
+    AnyElement, App, ClickEvent, Context, ElementId, Entity, FontWeight, PathPromptOptions, Render,
+    RenderOnce, Role, SharedString, Subscription, Window, div, prelude::*, px,
 };
-use gpui_kit::{prelude::FluentBuilder as _, *};
 use log::warn;
+use rust_i18n::t;
 
+use super::{PAGE_PADDING, centered, muted, page_header};
 use crate::backend::binary::BinaryArch;
 use crate::backend::events::{self, BackendEvent};
-use crate::backend::services::core_service::ReleaseChannel;
 use crate::backend::services::{
     bepinex_service::{self, BepInExTargetType},
-    core_service::{self, GamePlatform, ScrollbarVisibility},
+    core_service::{self, AppSettings, GamePlatform, ReleaseChannel, ScrollbarVisibility},
 };
 #[cfg(unix)]
 use crate::backend::services::{core_service::LinuxRunnerKind, finder_service};
 use crate::settings as app_settings;
-use crate::ui::icon::AppIcon;
+use crate::theme::{self, ActiveTheme as _};
+use crate::ui::button::Button;
+use crate::ui::controls::{Severity, card, empty_state, progress, switch, tag};
+use crate::ui::icon::{Icon, IconName};
+use crate::ui::input::{Input, InputEvent, TextInput};
+use crate::ui::overlay::toast;
+use crate::ui::scroll::ScrollArea;
+use crate::ui::select::Select;
 use crate::updater::{self, UpdateState};
-use gpui_kit::component::ActiveTheme;
-use rust_i18n::t;
 
-type PathSetter = Rc<dyn Fn(SharedString, &mut App)>;
+const NAV_WIDTH: f32 = 170.0;
 
 /// (locale code, native display name) pairs for the Settings → Appearance
 /// language dropdown. Codes come from the locale files under `locales/`; a
 /// code without an entry in `NAMES` is shown as-is.
-fn language_options() -> Vec<(SharedString, SharedString)> {
+fn language_options() -> Vec<(String, SharedString)> {
     const NAMES: &[(&str, &str)] = &[
         ("ar", "العربية"),
         ("en", "English"),
@@ -59,15 +58,18 @@ fn language_options() -> Vec<(SharedString, SharedString)> {
                 .map(|(_, name)| *name)
                 .unwrap_or(code.as_ref())
                 .to_string();
-            (code.into_owned().into(), name.into())
+            (code.into_owned(), name.into())
         })
         .collect()
 }
 
-pub struct SettingsView;
+pub struct SettingsView {
+    page: usize,
+    search: Entity<TextInput>,
+}
 
 impl SettingsView {
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.observe_global::<app_settings::SettingsGlobal>(|_, cx| cx.notify())
             .detach();
         cx.observe_global::<updater::UpdateGlobal>(|_, cx| cx.notify())
@@ -82,16 +84,428 @@ impl SettingsView {
             }
         });
 
-        Self
+        let search = cx.new(|cx| TextInput::new(window, cx).placeholder(|| t!("settings.search")));
+        cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
+            if *event == InputEvent::Change {
+                cx.notify();
+            }
+        })
+        .detach();
+        Self { page: 0, search }
     }
 }
 
-/// A setting item whose field is rendered under the label instead of beside
-/// it. The horizontal layout caps the label at 60% of the row and clips
-/// whatever doesn't fit in the rest, so anything wider than a switch or a
-/// short dropdown — text inputs, path pickers, button pairs — has to stack.
-fn stacked_item(title: impl Into<SharedString>, field: SettingField<SharedString>) -> SettingItem {
-    SettingItem::new(title, field).layout(Axis::Vertical)
+// ---------- the settings as data ----------
+
+struct Page {
+    title: SharedString,
+    icon: IconName,
+    groups: Vec<Group>,
+}
+
+#[derive(Default)]
+struct Group {
+    title: SharedString,
+    description: SharedString,
+    items: Vec<Item>,
+}
+
+struct Item {
+    title: SharedString,
+    description: SharedString,
+    control: AnyElement,
+    /// The control goes under the text instead of beside it: for anything as
+    /// wide as a path.
+    stacked: bool,
+}
+
+impl Page {
+    fn new(title: impl Into<SharedString>, icon: IconName, groups: Vec<Group>) -> Self {
+        Self {
+            title: title.into(),
+            icon,
+            groups,
+        }
+    }
+}
+
+impl Group {
+    fn new(title: impl Into<SharedString>, items: Vec<Item>) -> Self {
+        Self {
+            title: title.into(),
+            items,
+            ..Self::default()
+        }
+    }
+
+    fn description(mut self, text: impl Into<SharedString>) -> Self {
+        self.description = text.into();
+        self
+    }
+
+    /// The items matching a lowercase `query`: all of them if the group does.
+    fn matching(mut self, query: &str) -> Option<Self> {
+        if !self.title.to_lowercase().contains(query) {
+            self.items.retain(|item| {
+                item.title.to_lowercase().contains(query)
+                    || item.description.to_lowercase().contains(query)
+            });
+        }
+        (!self.items.is_empty()).then_some(self)
+    }
+}
+
+impl Item {
+    fn new(title: impl Into<SharedString>, control: impl IntoElement) -> Self {
+        Self {
+            title: title.into(),
+            description: SharedString::default(),
+            control: control.into_any_element(),
+            stacked: false,
+        }
+    }
+
+    fn description(mut self, text: impl Into<SharedString>) -> Self {
+        self.description = text.into();
+        self
+    }
+
+    fn stacked(mut self) -> Self {
+        self.stacked = true;
+        self
+    }
+}
+
+/// How to read and write one value of the settings.
+struct Field<T: 'static> {
+    get: fn(&AppSettings) -> &T,
+    get_mut: fn(&mut AppSettings) -> &mut T,
+}
+
+impl<T> Clone for Field<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for Field<T> {}
+
+macro_rules! field {
+    ($($path:tt)+) => {
+        Field {
+            get: |settings| &settings.$($path)+,
+            get_mut: |settings| &mut settings.$($path)+,
+        }
+    };
+}
+
+fn toggle(
+    id: &'static str,
+    title: impl Into<SharedString>,
+    description: impl Into<SharedString>,
+    field: Field<bool>,
+    cx: &App,
+) -> Item {
+    let title = title.into();
+    let on = *(field.get)(app_settings::get(cx));
+    let control = switch(id, title.clone(), on, false, cx, move |on, _, cx| {
+        app_settings::update(cx, |s| *(field.get_mut)(s) = on)
+    });
+    Item::new(title, control).description(description)
+}
+
+/// Pick one of `options`. `after` runs once the choice is saved.
+fn choice<T: Clone + PartialEq + 'static>(
+    id: &'static str,
+    title: impl Into<SharedString>,
+    options: Vec<(T, SharedString)>,
+    field: Field<T>,
+    after: fn(&T, &mut App),
+    cx: &App,
+) -> Item {
+    let title = title.into();
+    let current = (field.get)(app_settings::get(cx));
+    let selected = options.iter().position(|(value, _)| value == current);
+    let (values, labels): (Vec<T>, Vec<SharedString>) = options.into_iter().unzip();
+    let control = Select::new(id, title.clone(), labels, selected, move |ix, _, cx| {
+        app_settings::update(cx, |s| *(field.get_mut)(s) = values[ix].clone());
+        after(&values[ix], cx);
+    });
+    Item::new(title, control)
+}
+
+/// What a [`TextSetting`] holds, and so what its Browse button picks.
+#[derive(Clone, Copy, PartialEq)]
+enum TextKind {
+    Folder,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    File,
+    Url,
+}
+
+fn text(
+    id: &'static str,
+    title: impl Into<SharedString>,
+    kind: TextKind,
+    field: Field<String>,
+) -> Item {
+    Item::new(title, TextSetting { id, kind, field }).stacked()
+}
+
+/// A text setting, saved on Enter or when the input loses focus.
+#[derive(IntoElement)]
+struct TextSetting {
+    id: &'static str,
+    kind: TextKind,
+    field: Field<String>,
+}
+
+struct TextSettingState {
+    input: Entity<TextInput>,
+    /// The setting's value as last mirrored into `input`. Only a change to
+    /// the setting itself (Browse, Auto-detect) overwrites the input, so a
+    /// re-render mid-edit leaves the user's unsaved text alone.
+    synced: String,
+    _save: Subscription,
+}
+
+impl RenderOnce for TextSetting {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Self { id, kind, field } = self;
+        let value = (field.get)(app_settings::get(cx)).clone();
+        let initial = value.clone();
+        let state = window.use_keyed_state(id, cx, move |window, cx| {
+            let input = cx.new(|cx| TextInput::new(window, cx).with_value(initial.clone()));
+            let _save = cx.subscribe(&input, move |_, input, event: &InputEvent, cx| {
+                if *event == InputEvent::Change {
+                    return;
+                }
+                let edited = input.read(cx).value().trim().to_string();
+                if edited != *(field.get)(app_settings::get(cx)) {
+                    app_settings::update(cx, |s| *(field.get_mut)(s) = edited);
+                }
+            });
+            TextSettingState {
+                input,
+                synced: initial,
+                _save,
+            }
+        });
+        let input = state.read(cx).input.clone();
+        if state.read(cx).synced != value {
+            if input.read(cx).value() != value {
+                input.update(cx, |input, cx| input.set_value(value.clone(), cx));
+            }
+            state.update(cx, |state, _| state.synced = value);
+        }
+
+        div()
+            .flex()
+            .gap_2()
+            .w_full()
+            .child(div().flex_1().min_w_0().child(Input::new(&input)))
+            .children((kind != TextKind::Url).then(|| {
+                Button::new((ElementId::from(id), "browse"))
+                    .icon(IconName::FolderOpen)
+                    .label(t!("settings.path.browse"))
+                    .on_click(move |_, _, cx| browse(kind, field, cx))
+            }))
+    }
+}
+
+fn browse(kind: TextKind, field: Field<String>, cx: &mut App) {
+    let folder = kind == TextKind::Folder;
+    let receiver = cx.prompt_for_paths(PathPromptOptions {
+        files: !folder,
+        directories: folder,
+        multiple: false,
+        prompt: Some(if folder {
+            t!("settings.path.select_folder").into()
+        } else {
+            t!("settings.path.select_file").into()
+        }),
+    });
+    cx.spawn(async move |cx| {
+        let Ok(Ok(Some(paths))) = receiver.await else {
+            return;
+        };
+        if let Some(path) = paths.into_iter().next() {
+            let path = path.to_string_lossy().into_owned();
+            cx.update(|cx| app_settings::update(cx, |s| *(field.get_mut)(s) = path));
+        }
+    })
+    .detach();
+}
+
+// ---------- the pages ----------
+
+fn game_page(cx: &App) -> Page {
+    let platforms = GamePlatform::ALL
+        .into_iter()
+        .map(|p| (p, p.display_name().into()))
+        .collect();
+    let mut groups = vec![
+        Group::new(
+            t!("settings.group.installation"),
+            vec![
+                text(
+                    "among-us",
+                    t!("settings.among_us_path"),
+                    TextKind::Folder,
+                    field!(game.among_us_path),
+                )
+                .description(t!("settings.among_us_path_desc")),
+                Item::new(
+                    t!("settings.auto_detect"),
+                    Button::new("detect-among-us")
+                        .icon(IconName::Search)
+                        .label(t!("settings.auto_detect_among_us"))
+                        .on_click(|_, _, cx| detect_among_us(cx)),
+                )
+                .description(t!("settings.auto_detect_desc")),
+            ],
+        ),
+        Group::new(
+            t!("settings.group.platform"),
+            vec![
+                choice(
+                    "platform",
+                    t!("settings.game_platform"),
+                    platforms,
+                    field!(game.game_platform),
+                    |_, _| {},
+                    cx,
+                )
+                .description(t!("settings.game_platform_desc")),
+                toggle(
+                    "multiple-installations",
+                    t!("settings.multiple_installations"),
+                    t!("settings.multiple_installations_desc"),
+                    field!(show_installation_controls),
+                    cx,
+                ),
+            ],
+        ),
+    ];
+    if app_settings::get(cx).show_installation_controls {
+        groups.push(installations::group(cx));
+    }
+    Page::new(t!("settings.page.game"), IconName::Gamepad, groups)
+}
+
+fn launch_page(cx: &App) -> Page {
+    let items = vec![
+        toggle(
+            "close-on-launch",
+            t!("settings.close_on_launch"),
+            t!("settings.close_on_launch_desc"),
+            field!(close_on_launch),
+            cx,
+        ),
+        toggle(
+            "multi-instance",
+            t!("settings.multi_instance"),
+            t!("settings.multi_instance_desc"),
+            field!(allow_multi_instance_launch),
+            cx,
+        ),
+        toggle(
+            "gc-fix",
+            t!("settings.il2cpp_gc_fix"),
+            t!("settings.il2cpp_gc_fix_desc"),
+            field!(il2cpp_gc_fix),
+            cx,
+        ),
+    ];
+    Page::new(
+        t!("settings.page.launch"),
+        IconName::Rocket,
+        vec![Group::new(t!("settings.group.behavior"), items)],
+    )
+}
+
+fn appearance_page(cx: &App) -> Page {
+    let themes = theme::theme_names(cx)
+        .into_iter()
+        .map(|name| (name.clone(), name.into()))
+        .collect();
+    let theme_buttons = div()
+        .flex()
+        .flex_wrap()
+        .gap_2()
+        .child(
+            Button::new("open-themes-folder")
+                .icon(IconName::FolderOpen)
+                .label(t!("settings.open_themes_folder"))
+                .on_click(|_, _, cx| open_folder(&theme::themes_dir(), cx)),
+        )
+        .child(
+            Button::new("browse-themes")
+                .icon(IconName::ExternalLink)
+                .label(t!("settings.browse_themes"))
+                .on_click(|_, _, cx| {
+                    cx.open_url("https://github.com/longbridge/gpui-component/tree/main/themes")
+                }),
+        );
+    let items = vec![
+        choice(
+            "language",
+            t!("settings.language"),
+            language_options(),
+            field!(language),
+            |language, cx| {
+                rust_i18n::set_locale(language);
+                cx.refresh_windows();
+            },
+            cx,
+        )
+        .description(t!("settings.language_desc")),
+        choice(
+            "theme",
+            t!("settings.theme"),
+            themes,
+            field!(theme_name),
+            |name, cx| theme::apply(cx, name),
+            cx,
+        ),
+        Item::new(t!("settings.custom_themes"), theme_buttons)
+            .description(t!("settings.theme_desc"))
+            .stacked(),
+        toggle(
+            "stars",
+            t!("settings.stars_background"),
+            t!("settings.stars_background_desc"),
+            field!(show_stars_background),
+            cx,
+        ),
+        choice(
+            "scrollbars",
+            t!("settings.scrollbars"),
+            vec![
+                (
+                    ScrollbarVisibility::Scrolling,
+                    t!("settings.scrollbars_scrolling").into(),
+                ),
+                (
+                    ScrollbarVisibility::Hover,
+                    t!("settings.scrollbars_hover").into(),
+                ),
+                (
+                    ScrollbarVisibility::Always,
+                    t!("settings.scrollbars_always").into(),
+                ),
+            ],
+            field!(scrollbar_visibility),
+            |_, cx| cx.refresh_windows(),
+            cx,
+        )
+        .description(t!("settings.scrollbars_desc")),
+    ];
+    Page::new(
+        t!("settings.page.appearance"),
+        IconName::Palette,
+        vec![Group::new(t!("settings.group.theme"), items)],
+    )
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -110,89 +524,213 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
-/// Build the download/clear row + status description for one BepInEx cache
-/// architecture. The cache is sized once here and reused for both the "Clear"
-/// button's visibility and the description, instead of stat-ing the file twice.
-fn cache_item(arch: BinaryArch, label: gpui_kit::SharedString) -> SettingItem {
-    let (present, status): (bool, SharedString) = match core_service::get_bepinex_cache_path(arch) {
-        Ok(path) => match bepinex_service::cache_size(&path) {
-            Some(size) => (
-                true,
-                t!("settings.cache.cached", size = format_bytes(size)).into(),
+/// Download and clear buttons for one BepInEx cache architecture.
+fn cache_item(arch: BinaryArch, title: impl Into<SharedString>) -> Item {
+    let size =
+        core_service::get_bepinex_cache_path(arch).map(|path| bepinex_service::cache_size(&path));
+    let status = match &size {
+        Ok(Some(size)) => t!("settings.cache.cached", size = format_bytes(*size)),
+        Ok(None) => t!("settings.cache.not_cached"),
+        Err(_) => t!("settings.cache.path_unavailable"),
+    };
+    let present = matches!(size, Ok(Some(_)));
+    let buttons = div()
+        .flex()
+        .gap_2()
+        .children(present.then(|| {
+            Button::new(("clear-cache", arch as usize))
+                .danger()
+                .icon(IconName::Trash)
+                .label(t!("common.clear"))
+                .on_click(move |_, _, cx| clear_bepinex_cache(arch, cx))
+        }))
+        .child(
+            Button::new(("download-cache", arch as usize))
+                .icon(IconName::Download)
+                .label(t!("settings.cache.download"))
+                .on_click(move |_, _, cx| download_bepinex_cache(arch, cx)),
+        );
+    Item::new(title, buttons).description(status)
+}
+
+fn bepinex_page(cx: &App) -> Page {
+    let cache = Group::new(
+        t!("settings.group.cache"),
+        vec![
+            toggle(
+                "cache-bepinex",
+                t!("settings.cache_downloads"),
+                t!("settings.cache_downloads_desc"),
+                field!(cache_bepinex),
+                cx,
             ),
-            None => (false, t!("settings.cache.not_cached").into()),
-        },
-        Err(_) => (false, t!("settings.cache.path_unavailable").into()),
-    };
-    stacked_item(
-        label,
-        SettingField::render(move |_, _, _| {
-            div()
-                .flex()
-                .flex_wrap()
-                .gap_2()
-                .child(
-                    Button::new(SharedString::from(format!("cache-{}", arch.as_str())))
-                        .icon(Icon::new(AppIcon::Download))
-                        .label(t!("settings.cache.download"))
-                        .on_click(move |_, window, cx| download_bepinex_cache(arch, window, cx)),
-                )
-                .when(present, |row| {
-                    row.child(
-                        Button::new(SharedString::from(format!("clear-{}", arch.as_str())))
-                            .danger()
-                            .icon(Icon::new(IconName::Delete))
-                            .label(t!("common.clear"))
-                            .on_click(move |_, window, cx| clear_bepinex_cache(arch, window, cx)),
-                    )
-                })
-        }),
+            cache_item(BinaryArch::X64, t!("settings.cache.x64")),
+            cache_item(BinaryArch::X86, t!("settings.cache.x86")),
+        ],
+    );
+    let urls = Group::new(
+        t!("settings.group.download_urls"),
+        vec![
+            text(
+                "bepinex-x64",
+                t!("settings.bepinex_x64_url"),
+                TextKind::Url,
+                field!(bepinex_url_x64),
+            ),
+            text(
+                "bepinex-x86",
+                t!("settings.bepinex_x86_url"),
+                TextKind::Url,
+                field!(bepinex_url_x86),
+            ),
+        ],
     )
-    .description(status)
+    .description(t!("settings.download_urls_desc"));
+    Page::new(
+        t!("settings.page.bepinex"),
+        IconName::Puzzle,
+        vec![cache, urls],
+    )
 }
 
-fn patch_platform(value: SharedString, cx: &mut App) {
-    if let Some(platform) = GamePlatform::from_id(&value) {
-        app_settings::update(cx, |s| s.game.game_platform = platform);
+#[cfg(unix)]
+fn linux_page(cx: &App) -> Page {
+    let auto_detect = Item::new(
+        t!("settings.auto_detect"),
+        Button::new("detect-linux-runtime")
+            .icon(IconName::Search)
+            .label(t!("settings.linux.auto_detect"))
+            .on_click(|_, _, cx| detect_linux_runtime(cx)),
+    )
+    .description(t!("settings.linux.auto_detect_desc"));
+    let runner = choice(
+        "linux-runner",
+        t!("settings.linux.runner"),
+        vec![
+            (LinuxRunnerKind::Steam, "Steam".into()),
+            (LinuxRunnerKind::Proton, "Proton".into()),
+            (LinuxRunnerKind::Wine, "Wine".into()),
+        ],
+        field!(game.linux_runner_kind),
+        |_, _| {},
+        cx,
+    )
+    .description(t!("settings.linux.runner_desc"));
+    let runner_binary = || {
+        text(
+            "linux-runner-binary",
+            t!("settings.linux.runner_binary"),
+            TextKind::File,
+            field!(game.linux_runner_binary),
+        )
+    };
+    let proton_compat = || {
+        text(
+            "linux-proton-compat",
+            t!("settings.linux.proton_compat"),
+            TextKind::Folder,
+            field!(game.linux_proton_compat_data_path),
+        )
+        .description(t!("settings.linux.proton_compat_desc"))
+    };
+
+    // Only show the fields the selected runner actually uses.
+    let mut items = vec![auto_detect, runner];
+    match app_settings::get(cx).game.linux_runner_kind {
+        LinuxRunnerKind::Steam => items.push(proton_compat()),
+        LinuxRunnerKind::Wine => items.extend([
+            runner_binary(),
+            text(
+                "linux-wine-prefix",
+                t!("settings.linux.wine_prefix"),
+                TextKind::Folder,
+                field!(game.linux_wine_prefix),
+            ),
+            text(
+                "linux-wine-region-info",
+                t!("settings.linux.region_info_path"),
+                TextKind::File,
+                field!(linux_wine_region_info_path),
+            )
+            .description(t!("settings.linux.region_info_desc")),
+        ]),
+        LinuxRunnerKind::Proton => items.extend([
+            runner_binary(),
+            proton_compat(),
+            toggle(
+                "steam-run",
+                t!("settings.linux.steam_run"),
+                t!("settings.linux.steam_run_desc"),
+                field!(game.linux_proton_use_steam_run),
+                cx,
+            ),
+        ]),
     }
+    Page::new(
+        t!("settings.page.linux"),
+        IconName::Terminal,
+        vec![Group::new(t!("settings.group.runner"), items)],
+    )
 }
 
-fn patch_theme_name(value: SharedString, cx: &mut App) {
-    app_settings::update(cx, |s| s.theme_name = value.to_string());
-    crate::theme::apply(cx, &value);
-}
-
-fn patch_language(value: SharedString, cx: &mut App) {
-    app_settings::update(cx, |s| s.language = value.to_string());
-    rust_i18n::set_locale(&value);
-    // The sidebar and title bar live outside this view's tree and don't
-    // observe settings, so force everything to re-render in the new locale.
-    cx.refresh_windows();
-}
-
-fn patch_show_stars_background(value: bool, cx: &mut App) {
-    app_settings::update(cx, |s| s.show_stars_background = value);
-    // The stars layer lives in the workspace, which doesn't observe settings.
-    cx.refresh_windows();
-}
-
-fn patch_scrollbar_visibility(value: SharedString, cx: &mut App) {
-    let visibility = match value.as_ref() {
-        "hover" => ScrollbarVisibility::Hover,
-        "always" => ScrollbarVisibility::Always,
-        _ => ScrollbarVisibility::Scrolling,
-    };
-    app_settings::update(cx, |s| s.scrollbar_visibility = visibility);
-    crate::theme::apply_scrollbar_visibility(cx);
-    cx.refresh_windows();
-}
-
-fn patch_release_channel(value: SharedString, cx: &mut App) {
-    let channel = match value.as_ref() {
-        "nightly" => ReleaseChannel::Nightly,
-        _ => ReleaseChannel::Stable,
-    };
-    app_settings::update(cx, |s| s.release_channel = channel);
+fn about_page(cx: &App) -> Page {
+    let version = concat!("v", env!("CARGO_PKG_VERSION"));
+    let links = div()
+        .flex()
+        .flex_wrap()
+        .gap_2()
+        .child(
+            Button::new("about-view-source")
+                .icon(IconName::Github)
+                .label(t!("settings.view_source"))
+                .on_click(|_, _, cx| cx.open_url("https://github.com/All-Of-Us-Mods/Starlight-PC")),
+        )
+        .child(
+            Button::new("about-license")
+                .icon(IconName::BookOpen)
+                .label(t!("settings.license"))
+                .on_click(|_, _, cx| cx.open_url("https://www.gnu.org/licenses/gpl-3.0.html")),
+        )
+        .child(
+            Button::new("about-open-data")
+                .icon(IconName::FolderOpen)
+                .label(t!("settings.open_data_folder"))
+                .on_click(|_, _, cx| open_data_folder(cx)),
+        );
+    let mut groups = vec![Group::new(
+        "",
+        vec![
+            Item::new("Starlight PC", tag(version, cx.theme().primary, cx.theme()))
+                .description("© 2026 All Of Us Mods"),
+            Item::new("", links).stacked(),
+        ],
+    )];
+    // Only Windows can install an update in place (see `update_service`).
+    if cfg!(windows) {
+        groups.push(Group::new(
+            t!("settings.group.updates"),
+            vec![
+                choice(
+                    "release-channel",
+                    t!("settings.release_channel"),
+                    vec![
+                        (ReleaseChannel::Stable, t!("settings.channel_stable").into()),
+                        (
+                            ReleaseChannel::Nightly,
+                            t!("settings.channel_nightly").into(),
+                        ),
+                    ],
+                    field!(release_channel),
+                    |_, _| {},
+                    cx,
+                )
+                .description(t!("settings.release_channel_desc")),
+                Item::new(t!("settings.check_for_updates"), update_controls(cx))
+                    .description(update_status(updater::state(cx))),
+            ],
+        ));
+    }
+    Page::new(t!("settings.page.about"), IconName::Info, groups)
 }
 
 /// The updater's current phase, as the description under "Check for updates".
@@ -205,7 +743,7 @@ fn update_status(state: &UpdateState) -> String {
         UpdateState::Downloading { info, percent } => {
             let status = t!("update.downloading", version = info.version);
             match percent {
-                Some(percent) => format!("{status} — {percent}%"),
+                Some(percent) => format!("{status} · {percent}%"),
                 None => status.to_string(),
             }
         }
@@ -222,7 +760,7 @@ fn update_status(state: &UpdateState) -> String {
 
 /// The action for the updater's current phase: check (or retry the check),
 /// install (or retry the install), or the download in progress.
-fn render_update_controls(cx: &App) -> AnyElement {
+fn update_controls(cx: &App) -> AnyElement {
     match updater::state(cx) {
         UpdateState::Available(info)
         | UpdateState::Failed {
@@ -232,252 +770,121 @@ fn render_update_controls(cx: &App) -> AnyElement {
             .flex()
             .items_center()
             .gap_3()
-            .child(
-                Progress::new("update-progress")
-                    .w_32()
-                    .value(percent.unwrap_or(0) as f32)
-                    .loading(percent.is_none()),
-            )
+            .child(div().w(px(120.0)).child(progress(
+                "update-progress",
+                percent.map(f32::from),
+                cx.theme(),
+            )))
             .child(updater::install_button(info.clone(), cx))
             .into_any_element(),
         state => Button::new("check-for-updates")
-            .icon(Icon::new(AppIcon::Download))
+            .icon(IconName::Download)
             .label(t!("settings.check_now"))
             .loading(matches!(state, UpdateState::Checking))
-            .on_click(|_, window, cx| updater::check(window, cx))
+            .on_click(|_, _, cx| updater::check(cx))
             .into_any_element(),
     }
-}
-
-#[cfg(unix)]
-fn patch_linux_runner_kind(value: SharedString, cx: &mut App) {
-    let kind = match value.as_ref() {
-        "wine" => LinuxRunnerKind::Wine,
-        "steam" => LinuxRunnerKind::Steam,
-        _ => LinuxRunnerKind::Proton,
-    };
-    app_settings::update(cx, |s| s.game.linux_runner_kind = kind);
-}
-
-// ---------- path input field (Input + Browse button, two-way bound) ----------
-
-struct PathFieldState {
-    input: Entity<InputState>,
-    /// The setting's value as last mirrored into `input`. Only a change to
-    /// the setting itself (Browse, Auto-detect) overwrites the input, so a
-    /// re-render mid-edit leaves the user's unsaved text alone.
-    synced: SharedString,
-    _sub: Subscription,
-}
-
-/// File-path setting field. The input mirrors the global (so an external
-/// write like Auto-detect updates the visible text), edits are saved through
-/// `set` on Enter or when the input loses focus — not on every keystroke —
-/// and the Browse button opens the platform file picker.
-fn path_field(
-    key: &'static str,
-    directories_only: bool,
-    get: fn(&App) -> SharedString,
-    set: fn(SharedString, &mut App),
-) -> SettingField<SharedString> {
-    SettingField::render(move |options, window, cx| {
-        let value = get(cx);
-
-        let state_key = SharedString::from(format!("path-field-{key}"));
-        let value_for_init = value.clone();
-        let state = window.use_keyed_state(state_key, cx, move |window, cx| {
-            let input =
-                cx.new(|cx| InputState::new(window, cx).default_value(value_for_init.clone()));
-            let _sub = cx.subscribe(&input, move |_, input, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
-                    let edited = input.read(cx).value();
-                    if edited != get(cx) {
-                        set(edited, cx);
-                    }
-                }
-            });
-            PathFieldState {
-                input,
-                synced: value_for_init,
-                _sub,
-            }
-        });
-
-        let input_entity = state.read(cx).input.clone();
-        if state.read(cx).synced != value {
-            state.update(cx, |state, _| state.synced = value.clone());
-            if input_entity.read(cx).value() != value {
-                let val = value.clone();
-                input_entity.update(cx, |s, cx| s.set_value(val, window, cx));
-            }
-        }
-
-        let prompt: SharedString = if directories_only {
-            t!("settings.path.select_folder").into()
-        } else {
-            t!("settings.path.select_file").into()
-        };
-        let button_id = SharedString::from(format!("path-browse-{key}"));
-        let setter: PathSetter = Rc::new(set);
-
-        let input_el = Input::new(&input_entity)
-            .with_size(options.size())
-            .map(|this| {
-                if options.layout().is_horizontal() {
-                    this.w_64()
-                } else {
-                    this.w_full()
-                }
-            });
-
-        div().flex().gap_2().child(input_el).child(
-            Button::new(button_id)
-                .icon(Icon::new(IconName::FolderOpen))
-                .label(t!("settings.path.browse"))
-                .with_size(options.size())
-                .on_click(move |_, window, cx| {
-                    let receiver = cx.prompt_for_paths(PathPromptOptions {
-                        files: !directories_only,
-                        directories: directories_only,
-                        multiple: false,
-                        prompt: Some(prompt.clone()),
-                    });
-                    let setter = setter.clone();
-                    window
-                        .spawn(cx, async move |cx| {
-                            let Ok(Ok(Some(paths))) = receiver.await else {
-                                return;
-                            };
-                            let Some(path) = paths.into_iter().next() else {
-                                return;
-                            };
-                            let s: SharedString = path.to_string_lossy().into_owned().into();
-                            let _ = cx.update(|_, cx| setter(s, cx));
-                        })
-                        .detach();
-                }),
-        )
-    })
 }
 
 // ---------- action handlers (Detect / Cache / Clear) ----------
 
 #[cfg(unix)]
-fn detect_linux_runtime(window: &mut Window, cx: &mut App) {
+fn detect_linux_runtime(cx: &mut App) {
     let among_us_path = app_settings::get(cx).game.among_us_path.clone();
     let path_arg = (!among_us_path.trim().is_empty()).then_some(among_us_path);
     let detection = cx
         .background_executor()
         .spawn(async move { finder_service::detect_linux_runner(path_arg) });
-    window
-        .spawn(cx, async move |cx| {
-            let detection = detection.await;
-            let _ = cx.update(|window, cx| match detection {
-                Ok(detection) => {
-                    app_settings::update(cx, |s| {
-                        s.game.linux_runner_kind = detection.runner_kind;
-                        s.game.linux_runner_binary = detection.runner_binary.unwrap_or_default();
-                        s.game.linux_wine_prefix = detection.wine_prefix.unwrap_or_default();
-                        s.game.linux_proton_compat_data_path =
-                            detection.proton_compat_data_path.unwrap_or_default();
-                        s.game.linux_proton_steam_client_path =
-                            detection.proton_steam_client_path.unwrap_or_default();
-                        s.game.linux_proton_use_steam_run = detection.proton_use_steam_run;
-                    });
-                    window.push_notification(
-                        Notification::success(t!("settings.linux.detected").to_string()),
-                        cx,
-                    );
-                }
-                Err(e) => {
-                    warn!("detect_linux_runner failed: {e}");
-                    window.push_notification(
-                        Notification::error(t!("settings.detection_failed", error = e).to_string()),
-                        cx,
-                    );
-                }
-            });
-        })
-        .detach();
+    cx.spawn(async move |cx| {
+        let detection = detection.await;
+        cx.update(|cx| match detection {
+            Ok(detection) => {
+                app_settings::update(cx, |s| {
+                    s.game.linux_runner_kind = detection.runner_kind;
+                    s.game.linux_runner_binary = detection.runner_binary.unwrap_or_default();
+                    s.game.linux_wine_prefix = detection.wine_prefix.unwrap_or_default();
+                    s.game.linux_proton_compat_data_path =
+                        detection.proton_compat_data_path.unwrap_or_default();
+                    s.game.linux_proton_steam_client_path =
+                        detection.proton_steam_client_path.unwrap_or_default();
+                    s.game.linux_proton_use_steam_run = detection.proton_use_steam_run;
+                });
+                toast(Severity::Success, t!("settings.linux.detected"), cx);
+            }
+            Err(e) => {
+                warn!("detect_linux_runner failed: {e}");
+                toast(
+                    Severity::Error,
+                    t!("settings.detection_failed", error = e),
+                    cx,
+                );
+            }
+        });
+    })
+    .detach();
 }
 
-fn detect_among_us(window: &mut Window, cx: &mut App) {
+fn detect_among_us(cx: &mut App) {
     let detection = app_settings::detect_among_us(cx);
-    window
-        .spawn(cx, async move |cx| {
-            let detection = detection.await;
-            let _ = cx.update(|window, cx| match detection {
-                Ok(Some((path, store))) => {
-                    let msg = match store {
-                        Some(p) => t!(
-                            "settings.detected_store",
-                            store = p.display_name(),
-                            path = path
-                        )
-                        .to_string(),
-                        None => t!("settings.detected", path = path).to_string(),
-                    };
-                    window.push_notification(Notification::success(msg), cx);
-                }
-                Ok(None) => {
-                    window.push_notification(
-                        Notification::warning(t!("settings.not_detected").to_string()),
-                        cx,
-                    );
-                }
-                Err(e) => {
-                    warn!("detect_among_us failed: {e}");
-                    window.push_notification(
-                        Notification::error(t!("settings.detection_failed", error = e).to_string()),
-                        cx,
-                    );
-                }
-            });
-        })
-        .detach();
+    cx.spawn(async move |cx| {
+        let detection = detection.await;
+        cx.update(|cx| match detection {
+            Ok(Some((path, store))) => {
+                let message = match store {
+                    Some(p) => t!(
+                        "settings.detected_store",
+                        store = p.display_name(),
+                        path = path
+                    ),
+                    None => t!("settings.detected", path = path),
+                };
+                toast(Severity::Success, message, cx);
+            }
+            Ok(None) => toast(Severity::Warning, t!("settings.not_detected"), cx),
+            Err(e) => {
+                warn!("detect_among_us failed: {e}");
+                toast(
+                    Severity::Error,
+                    t!("settings.detection_failed", error = e),
+                    cx,
+                );
+            }
+        });
+    })
+    .detach();
 }
 
-fn download_bepinex_cache(arch: BinaryArch, window: &mut Window, cx: &mut App) {
+fn download_bepinex_cache(arch: BinaryArch, cx: &mut App) {
     let url = app_settings::get(cx).bepinex_url(arch).to_string();
     let cache_path = match core_service::get_bepinex_cache_path(arch) {
-        Ok(p) => p,
+        Ok(path) => path,
         Err(e) => {
-            window.push_notification(
-                Notification::error(t!("settings.cache.path_error", error = e).to_string()),
+            return toast(
+                Severity::Error,
+                t!("settings.cache.path_error", error = e),
                 cx,
             );
-            return;
         }
     };
-    let window_handle = window.window_handle();
+    let download = cx.background_executor().spawn(async move {
+        bepinex_service::download_bepinex_to_cache(url, cache_path, arch.as_str().to_string())
+    });
     cx.spawn(async move |cx| {
-        let result = cx
-            .background_executor()
-            .spawn(async move {
-                bepinex_service::download_bepinex_to_cache(
-                    url,
-                    cache_path,
-                    arch.as_str().to_string(),
-                )
-            })
-            .await;
-        let _ = window_handle.update(cx, |_, window, cx| match result {
-            Ok(()) => window.push_notification(
-                Notification::success(
-                    t!("settings.cache.downloaded", arch = arch.as_str()).to_string(),
-                ),
+        let result = download.await;
+        cx.update(|cx| match result {
+            Ok(()) => toast(
+                Severity::Success,
+                t!("settings.cache.downloaded", arch = arch.as_str()),
                 cx,
             ),
             Err(e) => {
                 warn!("BepInEx cache download ({}) failed: {e}", arch.as_str());
-                window.push_notification(
-                    Notification::error(
-                        t!(
-                            "settings.cache.download_failed",
-                            arch = arch.as_str(),
-                            error = e
-                        )
-                        .to_string(),
+                toast(
+                    Severity::Error,
+                    t!(
+                        "settings.cache.download_failed",
+                        arch = arch.as_str(),
+                        error = e
                     ),
                     cx,
                 );
@@ -487,42 +894,39 @@ fn download_bepinex_cache(arch: BinaryArch, window: &mut Window, cx: &mut App) {
     .detach();
 }
 
-fn clear_bepinex_cache(arch: BinaryArch, window: &mut Window, cx: &mut App) {
+fn clear_bepinex_cache(arch: BinaryArch, cx: &mut App) {
     let path = match core_service::get_bepinex_cache_path(arch) {
         Ok(path) => path,
         Err(e) => {
-            window.push_notification(
-                Notification::error(t!("settings.cache.path_error", error = e).to_string()),
+            return toast(
+                Severity::Error,
+                t!("settings.cache.path_error", error = e),
                 cx,
             );
-            return;
         }
     };
     let cleared = cx
         .background_executor()
         .spawn(async move { bepinex_service::clear_cache(path, arch.as_str().to_string()) });
-    window
-        .spawn(cx, async move |cx| {
-            let cleared = cleared.await;
-            let _ = cx.update(|window, cx| match cleared {
-                Ok(()) => window.push_notification(
-                    Notification::success(
-                        t!("settings.cache.cleared", arch = arch.as_str()).to_string(),
-                    ),
+    cx.spawn(async move |cx| {
+        let cleared = cleared.await;
+        cx.update(|cx| match cleared {
+            Ok(()) => toast(
+                Severity::Success,
+                t!("settings.cache.cleared", arch = arch.as_str()),
+                cx,
+            ),
+            Err(e) => {
+                warn!("clear_bepinex_cache failed: {e}");
+                toast(
+                    Severity::Error,
+                    t!("settings.cache.clear_failed", error = e),
                     cx,
-                ),
-                Err(e) => {
-                    warn!("clear_bepinex_cache failed: {e}");
-                    window.push_notification(
-                        Notification::error(
-                            t!("settings.cache.clear_failed", error = e).to_string(),
-                        ),
-                        cx,
-                    );
-                }
-            });
-        })
-        .detach();
+                );
+            }
+        });
+    })
+    .detach();
 }
 
 /// Open the app's data directory (settings, profiles, logs) in the platform
@@ -542,489 +946,170 @@ fn open_folder(dir: &std::path::Path, cx: &App) {
 
 // ---------- view ----------
 
-impl Render for SettingsView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+fn render_group(group: Group, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    let rows = group.items.into_iter().enumerate().map(|(ix, item)| {
+        let text = div()
+            .min_w_0()
+            .when(!item.title.is_empty(), |el| {
+                el.child(div().font_weight(FontWeight::MEDIUM).child(item.title))
+            })
+            .when(!item.description.is_empty(), |el| {
+                el.child(muted(item.description, theme))
+            });
+        div()
+            .flex()
+            .px_4()
+            .py(px(14.0))
+            .when(ix > 0, |el| el.border_t_1().border_color(theme.border))
+            .map(|el| {
+                if item.stacked {
+                    el.flex_col().gap(px(10.0)).child(text)
+                } else {
+                    el.items_center().gap_6().child(text.flex_1())
+                }
+            })
+            .child(item.control)
+    });
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .when(!group.title.is_empty(), |el| {
+            el.child(
+                div()
+                    .text_size(px(17.0))
+                    .font_weight(FontWeight::BOLD)
+                    .child(group.title),
+            )
+        })
+        .when(!group.description.is_empty(), |el| {
+            el.child(muted(group.description, theme))
+        })
+        .child(card(theme).mt_1().children(rows))
+        .into_any_element()
+}
+
+impl SettingsView {
+    fn render_nav(&self, pages: &[Page], cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme().clone();
-
-        let mut game_groups = vec![
-            SettingGroup::new()
-                .title(t!("settings.group.installation"))
-                .items(vec![
-                    stacked_item(
-                        t!("settings.among_us_path"),
-                        path_field(
-                            "among-us",
-                            true,
-                            |cx| app_settings::get(cx).game.among_us_path.clone().into(),
-                            |value, cx| {
-                                app_settings::update(cx, |s| {
-                                    s.game.among_us_path = value.to_string()
-                                })
-                            },
-                        ),
-                    )
-                    .description(t!("settings.among_us_path_desc").to_string()),
-                    stacked_item(
-                        t!("settings.auto_detect"),
-                        SettingField::render(|_, _, _| {
-                            Button::new("detect-among-us")
-                                .icon(Icon::new(AppIcon::Compass))
-                                .label(t!("settings.auto_detect_among_us"))
-                                .on_click(|_, window, cx| detect_among_us(window, cx))
-                        }),
-                    )
-                    .description(t!("settings.auto_detect_desc").to_string()),
-                ]),
-            SettingGroup::new()
-                .title(t!("settings.group.platform"))
-                .items(vec![
-                    SettingItem::new(
-                        t!("settings.game_platform"),
-                        SettingField::dropdown(
-                            GamePlatform::ALL
-                                .into_iter()
-                                .map(|p| (p.id().into(), p.display_name().into()))
-                                .collect(),
-                            |cx| app_settings::get(cx).game.game_platform.id().into(),
-                            patch_platform,
-                        ),
-                    )
-                    .description(t!("settings.game_platform_desc").to_string()),
-                    SettingItem::new(
-                        t!("settings.multiple_installations"),
-                        SettingField::switch(
-                            |cx| app_settings::get(cx).show_installation_controls,
-                            |value, cx| {
-                                app_settings::update(cx, |s| s.show_installation_controls = value)
-                            },
-                        ),
-                    )
-                    .description(t!("settings.multiple_installations_desc").to_string()),
-                ]),
-        ];
-        if app_settings::get(cx).show_installation_controls {
-            game_groups.push(installations::group());
-        }
-        let game_page = SettingPage::new(t!("settings.page.game"))
-            .default_open(true)
-            .groups(game_groups);
-
-        let launch_items = vec![
-            SettingItem::new(
-                t!("settings.close_on_launch"),
-                SettingField::switch(
-                    |cx| app_settings::get(cx).close_on_launch,
-                    |value, cx| app_settings::update(cx, |s| s.close_on_launch = value),
-                ),
-            )
-            .description(t!("settings.close_on_launch_desc").to_string()),
-            SettingItem::new(
-                t!("settings.multi_instance"),
-                SettingField::switch(
-                    |cx| app_settings::get(cx).allow_multi_instance_launch,
-                    |value, cx| app_settings::update(cx, |s| s.allow_multi_instance_launch = value),
-                ),
-            )
-            .description(t!("settings.multi_instance_desc").to_string()),
-            SettingItem::new(
-                t!("settings.il2cpp_gc_fix"),
-                SettingField::switch(
-                    |cx| app_settings::get(cx).il2cpp_gc_fix,
-                    |value, cx| app_settings::update(cx, |s| s.il2cpp_gc_fix = value),
-                ),
-            )
-            .description(t!("settings.il2cpp_gc_fix_desc").to_string()),
-        ];
-        let launch_page = SettingPage::new(t!("settings.page.launch")).group(
-            SettingGroup::new()
-                .title(t!("settings.group.behavior"))
-                .items(launch_items),
-        );
-
-        let theme_options: Vec<(SharedString, SharedString)> = crate::theme::theme_names(cx)
-            .into_iter()
-            .map(|name| (name.clone(), name))
-            .collect();
-
-        let language_options: Vec<(SharedString, SharedString)> = language_options();
-
-        let appearance_page = SettingPage::new(t!("settings.page.appearance")).group(
-            SettingGroup::new().title(t!("settings.group.theme")).items(vec![
-                SettingItem::new(
-                    t!("settings.language"),
-                    SettingField::dropdown(
-                        language_options,
-                        |cx| app_settings::get(cx).language.clone().into(),
-                        patch_language,
-                    ),
-                )
-                .description(t!("settings.language_desc").to_string()),
-                SettingItem::new(
-                    t!("settings.theme"),
-                    SettingField::scrollable_dropdown(
-                        theme_options,
-                        |cx| app_settings::get(cx).theme_name.clone().into(),
-                        patch_theme_name,
-                    ),
-                )
-                .description(t!("settings.theme_desc").to_string()),
-                // Sits right under the theme dropdown rather than in a titled row of
-                // its own: both buttons are about where themes come from.
-                SettingItem::render(|_, _, _| {
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_2()
-                        .child(
-                            Button::new("open-themes-folder")
-                                .icon(Icon::new(IconName::FolderOpen))
-                                .label(t!("settings.open_themes_folder"))
-                                .on_click(|_, _, cx| {
-                                    open_folder(&crate::theme::themes_dir(), cx)
-                                }),
-                        )
-                        .child(
-                            Button::new("browse-themes")
-                                .icon(Icon::new(IconName::ExternalLink))
-                                .label(t!("settings.browse_themes"))
-                                .on_click(|_, _, cx| {
-                                    cx.open_url(
-                                        "https://github.com/longbridge/gpui-component/tree/main/themes",
-                                    )
-                                }),
-                        )
-                }),
-                SettingItem::new(
-                    t!("settings.stars_background"),
-                    SettingField::switch(
-                        |cx| app_settings::get(cx).show_stars_background,
-                        patch_show_stars_background,
-                    ),
-                )
-                .description(t!("settings.stars_background_desc").to_string()),
-                SettingItem::new(
-                    t!("settings.scrollbars"),
-                    SettingField::dropdown(
-                        vec![
-                            ("scrolling".into(), t!("settings.scrollbars_scrolling").to_string().into()),
-                            ("hover".into(), t!("settings.scrollbars_hover").to_string().into()),
-                            ("always".into(), t!("settings.scrollbars_always").to_string().into()),
-                        ],
-                        |cx| match app_settings::get(cx).scrollbar_visibility {
-                            ScrollbarVisibility::Scrolling => "scrolling".into(),
-                            ScrollbarVisibility::Hover => "hover".into(),
-                            ScrollbarVisibility::Always => "always".into(),
-                        },
-                        patch_scrollbar_visibility,
-                    ),
-                )
-                .description(t!("settings.scrollbars_desc").to_string()),
-            ]));
-
-        let bepinex_page = SettingPage::new(t!("settings.page.bepinex")).groups(vec![
-            SettingGroup::new()
-                .title(t!("settings.group.cache"))
-                .items(vec![
-                    SettingItem::new(
-                        t!("settings.cache_downloads"),
-                        SettingField::switch(
-                            |cx| app_settings::get(cx).cache_bepinex,
-                            |value, cx| app_settings::update(cx, |s| s.cache_bepinex = value),
-                        ),
-                    )
-                    .description(t!("settings.cache_downloads_desc").to_string()),
-                    cache_item(BinaryArch::X64, t!("settings.cache.x64").into()),
-                    cache_item(BinaryArch::X86, t!("settings.cache.x86").into()),
-                ]),
-            SettingGroup::new()
-                .title(t!("settings.group.download_urls"))
-                .description(t!("settings.download_urls_desc"))
-                .items(vec![
-                    stacked_item(
-                        t!("settings.bepinex_x64_url"),
-                        SettingField::input(
-                            |cx| app_settings::get(cx).bepinex_url_x64.clone().into(),
-                            |value, cx| {
-                                app_settings::update(cx, |s| s.bepinex_url_x64 = value.to_string())
-                            },
-                        ),
-                    ),
-                    stacked_item(
-                        t!("settings.bepinex_x86_url"),
-                        SettingField::input(
-                            |cx| app_settings::get(cx).bepinex_url_x86.clone().into(),
-                            |value, cx| {
-                                app_settings::update(cx, |s| s.bepinex_url_x86 = value.to_string())
-                            },
-                        ),
-                    ),
-                ]),
-        ]);
-
-        #[cfg(unix)]
-        let linux_page = {
-            let kind = app_settings::get(cx).game.linux_runner_kind.clone();
-
-            let auto_detect = SettingItem::new(
-                t!("settings.auto_detect"),
-                SettingField::render(|_, _, _| {
-                    Button::new("detect-linux-runtime")
-                        .icon(Icon::new(AppIcon::Compass))
-                        .label(t!("settings.linux.auto_detect"))
-                        .on_click(|_, window, cx| detect_linux_runtime(window, cx))
-                }),
-            )
-            .description(t!("settings.linux.auto_detect_desc").to_string());
-
-            let runner = SettingItem::new(
-                t!("settings.linux.runner"),
-                SettingField::dropdown(
-                    vec![
-                        ("steam".into(), "Steam".into()),
-                        ("proton".into(), "Proton".into()),
-                        ("wine".into(), "Wine".into()),
-                    ],
-                    |cx| match app_settings::get(cx).game.linux_runner_kind {
-                        LinuxRunnerKind::Wine => "wine".into(),
-                        LinuxRunnerKind::Proton => "proton".into(),
-                        LinuxRunnerKind::Steam => "steam".into(),
-                    },
-                    patch_linux_runner_kind,
-                ),
-            )
-            .description(t!("settings.linux.runner_desc").to_string());
-
-            let runner_binary = stacked_item(
-                t!("settings.linux.runner_binary"),
-                path_field(
-                    "linux-runner-binary",
-                    false,
-                    |cx| {
-                        app_settings::get(cx)
-                            .game
-                            .linux_runner_binary
-                            .clone()
-                            .into()
-                    },
-                    |value, cx| {
-                        app_settings::update(cx, |s| s.game.linux_runner_binary = value.to_string())
-                    },
-                ),
-            );
-
-            let wine_prefix = stacked_item(
-                t!("settings.linux.wine_prefix"),
-                path_field(
-                    "linux-wine-prefix",
-                    true,
-                    |cx| app_settings::get(cx).game.linux_wine_prefix.clone().into(),
-                    |value, cx| {
-                        app_settings::update(cx, |s| s.game.linux_wine_prefix = value.to_string())
-                    },
-                ),
-            );
-
-            let wine_region_info = stacked_item(
-                t!("settings.linux.region_info_path"),
-                path_field(
-                    "linux-wine-region-info",
-                    false,
-                    |cx| {
-                        app_settings::get(cx)
-                            .linux_wine_region_info_path
-                            .clone()
-                            .into()
-                    },
-                    |value, cx| {
-                        app_settings::update(cx, |s| {
-                            s.linux_wine_region_info_path = value.to_string()
-                        })
-                    },
-                ),
-            )
-            .description(t!("settings.linux.region_info_desc").to_string());
-
-            let proton_compat = stacked_item(
-                t!("settings.linux.proton_compat"),
-                path_field(
-                    "linux-proton-compat",
-                    true,
-                    |cx| {
-                        app_settings::get(cx)
-                            .game
-                            .linux_proton_compat_data_path
-                            .clone()
-                            .into()
-                    },
-                    |value, cx| {
-                        app_settings::update(cx, |s| {
-                            s.game.linux_proton_compat_data_path = value.to_string()
-                        })
-                    },
-                ),
-            )
-            .description(t!("settings.linux.proton_compat_desc").to_string());
-
-            let steam_run = SettingItem::new(
-                t!("settings.linux.steam_run"),
-                SettingField::switch(
-                    |cx| app_settings::get(cx).game.linux_proton_use_steam_run,
-                    |value, cx| {
-                        app_settings::update(cx, |s| s.game.linux_proton_use_steam_run = value)
-                    },
-                ),
-            )
-            .description(t!("settings.linux.steam_run_desc").to_string());
-
-            // Only show the fields the selected runner actually uses.
-            let items = match kind {
-                LinuxRunnerKind::Steam => vec![auto_detect, runner, proton_compat],
-                LinuxRunnerKind::Wine => {
-                    vec![
-                        auto_detect,
-                        runner,
-                        runner_binary,
-                        wine_prefix,
-                        wine_region_info,
-                    ]
-                }
-                LinuxRunnerKind::Proton => {
-                    vec![auto_detect, runner, runner_binary, proton_compat, steam_run]
-                }
-            };
-
-            SettingPage::new(t!("settings.page.linux")).group(
-                SettingGroup::new()
-                    .title(t!("settings.group.runner"))
-                    .description(t!("settings.group.runner_desc"))
-                    .items(items),
-            )
-        };
-
-        // Only Windows can install an update in place (see `update_service`),
-        // so only Windows gets the group (added to the About page below).
-        let updates_group = SettingGroup::new()
-            .title(t!("settings.group.updates"))
-            .items(vec![
-                SettingItem::new(
-                    t!("settings.release_channel"),
-                    SettingField::dropdown(
-                        vec![
-                            (
-                                "stable".into(),
-                                t!("settings.channel_stable").to_string().into(),
-                            ),
-                            (
-                                "nightly".into(),
-                                t!("settings.channel_nightly").to_string().into(),
-                            ),
-                        ],
-                        |cx| match app_settings::get(cx).release_channel {
-                            ReleaseChannel::Stable => "stable".into(),
-                            ReleaseChannel::Nightly => "nightly".into(),
-                        },
-                        patch_release_channel,
-                    ),
-                )
-                .description(t!("settings.release_channel_desc").to_string()),
-                SettingItem::new(
-                    t!("settings.check_for_updates"),
-                    SettingField::render(|_, _, cx| render_update_controls(cx)),
-                )
-                .description(update_status(updater::state(cx))),
-            ]);
-
-        let about_page =
-            SettingPage::new(t!("settings.page.about")).group(SettingGroup::new().items(vec![
-                SettingItem::render(|_, _window, cx| {
-                    let theme = cx.theme().clone();
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_3()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_lg()
-                                        .font_weight(FontWeight::BOLD)
-                                        .child("Starlight PC"),
-                                )
-                                .child(
-                                    Tag::secondary()
-                                        .small()
-                                        .rounded_full()
-                                        .child(concat!("v", env!("CARGO_PKG_VERSION"))),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .text_sm()
-                                .text_color(theme.muted_foreground)
-                                .child("♡ 2026 All Of Us Mods")
-                                .child("|")
-                                .child(
-                                    Link::new("about-license-link")
-                                        .href("https://www.gnu.org/licenses/gpl-3.0.html")
-                                        .child(t!("settings.license")),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .gap_2()
-                                .child(
-                                    Button::new("about-view-source")
-                                        .icon(Icon::new(IconName::ExternalLink))
-                                        .label(t!("settings.view_source"))
-                                        .on_click(|_, _, cx| {
-                                            cx.open_url(
-                                                "https://github.com/All-Of-Us-Mods/Starlight-PC",
-                                            )
-                                        }),
-                                )
-                                .child(
-                                    Button::new("about-open-data")
-                                        .icon(Icon::new(IconName::FolderOpen))
-                                        .label(t!("settings.open_data_folder"))
-                                        .on_click(|_, _, cx| open_data_folder(cx)),
-                                ),
-                        )
-                }),
-            ]));
-
-        let about_page = if cfg!(windows) {
-            about_page.group(updates_group)
-        } else {
-            about_page
-        };
-
-        crate::views::page_root("settings-page", &theme)
-            .overflow_y_scrollbar()
-            .gap_4()
+        let items = pages.iter().enumerate().map(|(ix, page)| {
+            let active = ix == self.page && self.search.read(cx).value().trim().is_empty();
+            let (fg, ring, hover) = (theme.foreground, theme.ring, theme.hover.opacity(0.6));
+            div()
+                .id(("settings-page", ix))
+                .role(Role::Tab)
+                .aria_label(page.title.clone())
+                .aria_selected(active)
+                .tab_index(0)
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .h(px(36.0))
+                .px_3()
+                .rounded_full()
+                .border_1()
+                .border_color(gpui::transparent_black())
+                .map(|el| {
+                    if active {
+                        el.bg(theme.secondary).font_weight(FontWeight::MEDIUM)
+                    } else {
+                        el.text_color(theme.muted_foreground)
+                    }
+                })
+                .hover(move |s| {
+                    if active {
+                        s
+                    } else {
+                        s.bg(hover).text_color(fg)
+                    }
+                })
+                .focus_visible(move |s| s.border_color(ring))
+                .child(Icon::new(page.icon).color(if active {
+                    theme.primary
+                } else {
+                    theme.muted_foreground
+                }))
+                .child(div().min_w_0().truncate().child(page.title.clone()))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.page = ix;
+                    this.search
+                        .update(cx, |search, cx| search.set_value("", cx));
+                    cx.notify();
+                }))
+        });
+        div()
+            .flex()
+            .flex_none()
+            .flex_col()
+            .gap_1()
+            .w(px(NAV_WIDTH))
             .child(
                 div()
-                    .text_2xl()
-                    .font_weight(FontWeight::BOLD)
-                    .child(t!("nav.settings")),
+                    .pb_2()
+                    .child(Input::new(&self.search).icon(IconName::Search)),
+            )
+            .children(items)
+    }
+}
+
+impl Render for SettingsView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let pages = vec![
+            game_page(cx),
+            launch_page(cx),
+            appearance_page(cx),
+            bepinex_page(cx),
+            #[cfg(unix)]
+            linux_page(cx),
+            about_page(cx),
+        ];
+        let nav = self.render_nav(&pages, cx);
+
+        let query = self.search.read(cx).value().trim().to_lowercase();
+        let (scroll_id, groups): (_, Vec<Group>) = if query.is_empty() {
+            let page = pages.into_iter().nth(self.page);
+            (self.page, page.map(|page| page.groups).unwrap_or_default())
+        } else {
+            let groups = pages.into_iter().flat_map(|page| page.groups);
+            (
+                usize::MAX,
+                groups.filter_map(|group| group.matching(&query)).collect(),
+            )
+        };
+        let content = if groups.is_empty() {
+            vec![
+                empty_state(IconName::Search, t!("settings.no_results"), cx.theme())
+                    .into_any_element(),
+            ]
+        } else {
+            groups
+                .into_iter()
+                .map(|group| render_group(group, cx))
+                .collect()
+        };
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(
+                centered(page_header(t!("nav.settings")))
+                    .pt(px(28.0))
+                    .pb(px(18.0)),
             )
             .child(
-                Settings::new("starlight-settings")
-                    .sidebar_width(px(190.0))
-                    .pages({
-                        #[cfg_attr(not(unix), allow(unused_mut))]
-                        let mut pages = vec![game_page, launch_page, appearance_page, bepinex_page];
-                        #[cfg(unix)]
-                        pages.push(linux_page);
-                        pages.push(about_page);
-                        pages
-                    }),
+                centered(div()).flex().flex_1().min_h_0().child(nav).child(
+                    div().flex_1().min_w_0().h_full().child(
+                        // Its own scroll position per page.
+                        ScrollArea::fill(("settings-content", scroll_id))
+                            .pl_6()
+                            .pb(px(PAGE_PADDING))
+                            .gap(px(26.0))
+                            .children(content),
+                    ),
+                ),
             )
     }
 }

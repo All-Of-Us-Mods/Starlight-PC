@@ -1,7 +1,7 @@
 //! The on-disk `AppSettings`, mirrored in a global so the Settings widget's
 //! `Fn(&App)` readers and setters can reach it.
 
-use gpui_kit::{App, Global, Task};
+use gpui::{App, Global, Task};
 use log::warn;
 
 use crate::backend::error::AppResult;

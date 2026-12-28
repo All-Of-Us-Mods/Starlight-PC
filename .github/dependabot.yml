@@ -6,13 +6,11 @@ updates:
       interval: weekly
     open-pull-requests-limit: 5
     groups:
-      # tree-sitter links a native library, so there can only be one copy: it
-      # has to match the version gpui-kit uses. Listed first: a dependency joins
-      # the first group that matches it.
+      # The two are released together. Listed first: a dependency joins the
+      # first group that matches it.
       gpui:
         patterns:
-          - "gpui-kit"
-          - "tree-sitter*"
+          - "gpui*"
       # One PR for the routine churn; majors still come in on their own,
       # since those are the ones that need code changes.
       cargo-minor-and-patch:

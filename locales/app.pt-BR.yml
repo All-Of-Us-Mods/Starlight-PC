@@ -1,9 +1,9 @@
 nav:
-  home: Home
   explore: Explorar
   library: Biblioteca
   servers: Servidores
   lobbies: Salas
+  news: Notícias
   settings: Configurações
 common:
   cancel: Cancelar
@@ -21,18 +21,12 @@ time:
   hours_minutes: "%{hours}h %{minutes}m"
   minutes: "%{minutes} min"
   less_than_minute: "< 1 min"
-home:
-  news: Notícias
-  trending: Mods em Alta
 news:
-  unknown_date: Data desconhecida
   posted_by: "Postado por %{author}"
-  content: Conteúdo
 explore:
   search: Procurar mods...
   load_failed: "Falha ao carregar os mods: %{error}"
   no_mods: Nenhum mod encontrado.
-  type_label: Tipo
   sort:
     downloads: Downloads
     updated: Atualizado recentemente
@@ -64,6 +58,7 @@ library:
   card_stats: "%{mods} mods · %{played} jogado"
   last_launched: "Última vez iniciado %{when}"
 mod:
+  links: Links
   fallback_title: Mod
   new_profile_name: Novo nome do perfil
   empty_profile_name: O nome do perfil não pode estar vazio
@@ -74,11 +69,8 @@ mod:
   install_version: "Instalar v%{version}"
   downloads: "%{count} downloads"
   updated: "Atualizado %{date}"
-  type_label: "Tipo: %{kind}"
   about: Sobre
   changelog: Registro de alterações
-  links: Links
-  licensed_under: "Licenciado sob %{license}"
   resolving: Resolvendo dependências…
   installed: Instalado.
   new_profile_chip: + Novo perfil
@@ -249,7 +241,6 @@ settings:
     cache: Cache
     download_urls: URLs de Download
     runner: Executor
-    runner_desc: 'A Steam é iniciada pelo cliente Steam (a Steam deve estar em execução). Para inicializações com mods, defina as opções de inicialização da Steam do jogo como WINEDLLOVERRIDES="winhttp=n,b" %command%.'
   among_us_path: Caminho do Among Us
   among_us_path_desc: Pasta que contém o Among Us.exe.
   auto_detect: Detectar automaticamente

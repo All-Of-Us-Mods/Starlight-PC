@@ -1,5 +1,10 @@
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use std::sync::Arc;
+
+use gpui::{
+    AnyElement, AnyWindowHandle, App, AsyncApp, Context, Entity, FocusHandle, FontFeatures,
+    FontWeight, MouseButton, NavigationDirection, Role, SharedString, StyleRefinement, WeakEntity,
+    Window, div, img, prelude::*, px,
+};
 use log::warn;
 use rust_i18n::t;
 
@@ -9,62 +14,44 @@ use crate::backend::services::launch_service;
 use crate::backend::services::profile_service::{self, ProfileEntry};
 use crate::backend::state::game_runtime;
 use crate::settings as app_settings;
-use crate::ui::icon::AppIcon;
+use crate::theme::{self, ActiveTheme as _};
+use crate::ui::button::Button;
+use crate::ui::controls::Severity;
+use crate::ui::icon::{Icon, IconName, LOGO};
+use crate::ui::overlay::{self, Toast, toast};
 use crate::ui::stars_background::StarsBackground;
+use crate::ui::window_frame::{
+    TITLE_BAR_HEIGHT, bottom_right_radius, caption_buttons, no_drag, title_bar, window_frame,
+};
 use crate::updater;
-use crate::views::explore::ExploreView;
-use crate::views::home::HomeView;
+use crate::views::explore::{ExploreEvent, ExploreView};
 use crate::views::library::{LibraryEvent, LibraryView};
 use crate::views::library_detail::{LibraryDetailEvent, LibraryDetailView};
 use crate::views::lobbies::LobbiesView;
 use crate::views::mod_detail::{ModDetailEvent, ModDetailView};
+use crate::views::news::{NewsEvent, NewsView};
 use crate::views::news_detail::NewsDetailView;
 use crate::views::servers::ServersView;
 use crate::views::settings::SettingsView;
-use gpui_kit::component::ActiveTheme;
-use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::notification::Notification;
-use gpui_kit::component::sidebar::{
-    Sidebar, SidebarCollapsible, SidebarHeader, SidebarMenu, SidebarMenuItem,
-};
-use gpui_kit::component::{Disableable, Icon, IconName, Sizable, TitleBar, WindowExt};
 
-/// Icon-rail width — matches gpui-component's own collapsed sidebar width, so
-/// the rail and the element inside it agree.
-pub const SIDEBAR_COLLAPSED_WIDTH: f32 = 48.0;
-/// Narrower than this, the header drops the "Starlight" wordmark and keeps
-/// just the star — the nav labels still fit, so only the header gives way.
-pub const SIDEBAR_WORDMARK_WIDTH: f32 = 140.0;
-/// Dragging narrower than this snaps the sidebar to the icon rail. Labels stop
-/// fitting somewhere around here, which is what makes it the right cutoff.
-pub const SIDEBAR_COLLAPSE_WIDTH: f32 = 90.0;
-/// Widest the sidebar can be dragged; past this it just eats the content area.
-pub const SIDEBAR_MAX_WIDTH: f32 = 320.0;
-
-/// Width the sidebar actually lays out at for a given dragged width: either
-/// the icon rail or the dragged width itself.
-pub fn sidebar_layout_width(dragged: f32) -> f32 {
-    if dragged < SIDEBAR_COLLAPSE_WIDTH {
-        SIDEBAR_COLLAPSED_WIDTH
-    } else {
-        dragged.min(SIDEBAR_MAX_WIDTH)
-    }
-}
+const SIDEBAR_WIDTH: f32 = 200.0;
+/// What the traffic lights take up at the left of the title bar.
+const MACOS_CAPTION_WIDTH: f32 = 78.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
-    Home,
-    Explore,
     Library,
+    Explore,
     Servers,
     Lobbies,
+    News,
     Settings,
 }
 
 impl Tab {
-    fn label(self) -> gpui_kit::SharedString {
+    fn label(self) -> SharedString {
         match self {
-            Tab::Home => t!("nav.home").into(),
+            Tab::News => t!("nav.news").into(),
             Tab::Explore => t!("nav.explore").into(),
             Tab::Library => t!("nav.library").into(),
             Tab::Servers => t!("nav.servers").into(),
@@ -73,14 +60,14 @@ impl Tab {
         }
     }
 
-    fn icon(self) -> Icon {
+    fn icon(self) -> IconName {
         match self {
-            Tab::Home => Icon::new(AppIcon::Home),
-            Tab::Explore => Icon::new(AppIcon::Compass),
-            Tab::Library => Icon::new(AppIcon::Library),
-            Tab::Servers => Icon::new(IconName::Globe),
-            Tab::Lobbies => Icon::new(IconName::LayoutDashboard),
-            Tab::Settings => Icon::new(IconName::Settings),
+            Tab::News => IconName::Newspaper,
+            Tab::Explore => IconName::Compass,
+            Tab::Library => IconName::Library,
+            Tab::Servers => IconName::Globe,
+            Tab::Lobbies => IconName::Gamepad,
+            Tab::Settings => IconName::Settings,
         }
     }
 }
@@ -90,11 +77,11 @@ impl Tab {
 /// state-preserving) entity so back/forward can revisit them.
 #[derive(Clone)]
 enum Page {
-    Home,
-    Explore,
     Library,
+    Explore,
     Servers,
     Lobbies,
+    News,
     Settings,
     ModDetail(Entity<ModDetailView>),
     LibraryDetail(Entity<LibraryDetailView>),
@@ -106,25 +93,21 @@ pub struct Workspace {
     history: Vec<Page>,
     cursor: usize,
     library: Entity<LibraryView>,
-    home: Entity<HomeView>,
+    news: Entity<NewsView>,
     explore: Entity<ExploreView>,
     servers: Entity<ServersView>,
     lobbies: Entity<LobbiesView>,
     settings: Entity<SettingsView>,
-    /// Most recently launched profile, shown as the title-bar quick-launch
-    /// button. `None` until some profile has been launched at least once.
+    /// Holds focus while no control does, so key bindings reach the window.
+    focus: FocusHandle,
+    /// Most recently launched profile, offered for a quick launch in the
+    /// sidebar. `None` until some profile has been launched at least once.
     last_launched: Option<ProfileEntry>,
     /// Live game-instance counts (from `GameStateChanged`); when `running_count`
-    /// is non-zero the title-bar button becomes a red "Stop".
+    /// is non-zero the quick launch becomes "Stop".
     running_count: usize,
-    /// Width the sidebar has been dragged to. Tracks the cursor live while
-    /// dragging and is written back to settings on release; below
-    /// [`SIDEBAR_COLLAPSE_WIDTH`] the sidebar renders as an icon rail.
-    sidebar_width: f32,
-    /// True between mouse-down on the resize handle and the matching mouse-up.
-    sidebar_resizing: bool,
     /// Drift ticks notify this entity, and GPUI re-renders a notified view's
-    /// ancestors too — so every tick re-renders the workspace chrome. Pages
+    /// ancestors too — so every tick re-renders the sidebar. Pages
     /// are embedded cached (see `render_content`), which keeps them out of it.
     stars: Entity<StarsBackground>,
 }
@@ -147,29 +130,22 @@ fn deliver_deep_link(
 impl Workspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let library = cx.new(|cx| LibraryView::new(window, cx));
-        let home = cx.new(HomeView::new);
+        let news = cx.new(NewsView::new);
         let explore = cx.new(|cx| ExploreView::new(window, cx));
         let servers = cx.new(ServersView::new);
         let lobbies = cx.new(|_| LobbiesView::new());
-        let settings = cx.new(SettingsView::new);
+        let settings = cx.new(|cx| SettingsView::new(window, cx));
         let initial = game_runtime::current_state();
 
-        cx.subscribe_in(
-            &home,
-            window,
-            |this, _, ev: &crate::views::home::HomeEvent, window, cx| match ev {
-                crate::views::home::HomeEvent::OpenMod(id) => this.open_mod(id.clone(), window, cx),
-                crate::views::home::HomeEvent::OpenNews(post) => this.open_news(post.clone(), cx),
-            },
-        )
+        cx.subscribe(&news, |this, _, event: &NewsEvent, cx| match event {
+            NewsEvent::Open(post) => this.open_news(post.clone(), cx),
+        })
         .detach();
         cx.subscribe_in(
             &explore,
             window,
-            |this, _, ev: &crate::views::explore::ExploreEvent, window, cx| match ev {
-                crate::views::explore::ExploreEvent::OpenMod(id) => {
-                    this.open_mod(id.clone(), window, cx)
-                }
+            |this, _, event: &ExploreEvent, window, cx| match event {
+                ExploreEvent::OpenMod(id) => this.open_mod(id.clone(), window, cx),
             },
         )
         .detach();
@@ -200,7 +176,7 @@ impl Workspace {
                 }
                 match event {
                     // Any profile change (a launch, a rename, a delete) can
-                    // change the title-bar quick-launch target.
+                    // change the quick-launch target.
                     BackendEvent::ProfileChanged(_) => {
                         let _ = this.update(cx, |_, cx| Self::reload_last_launched(cx));
                     }
@@ -228,29 +204,40 @@ impl Workspace {
 
         // Only Windows can install an update in place (see `update_service`).
         if cfg!(windows) {
-            Self::check_for_update_on_startup(window, cx);
+            Self::check_for_update_on_startup(cx);
         }
-        // Redraw the "update available" notification's button as the
-        // update moves through its phases.
+        // Redraw the "update available" toast's button as the update moves
+        // through its phases, and the starfield as it is switched on and off.
         cx.observe_global::<updater::UpdateGlobal>(|_, cx| cx.notify())
             .detach();
+        cx.observe_global::<app_settings::SettingsGlobal>(|_, cx| cx.notify())
+            .detach();
+        // Theme files may have been edited while another app had the focus.
+        cx.observe_window_activation(window, |_, window, cx| {
+            if window.is_window_active() {
+                theme::reload(cx);
+            }
+        })
+        .detach();
 
-        Self::first_run_detect_game(window, cx);
-        Self::offer_legacy_migration(library.clone(), window, cx);
+        Self::first_run_detect_game(cx);
+        Self::offer_legacy_migration(library.clone(), cx);
+
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
 
         Self {
+            focus,
             history: vec![Page::Library],
             cursor: 0,
             library,
-            home,
+            news,
             explore,
             servers,
             lobbies,
             settings,
             last_launched: None,
             running_count: initial.running_count,
-            sidebar_width: app_settings::get(cx).sidebar_width,
-            sidebar_resizing: false,
             stars: cx.new(StarsBackground::new),
         }
     }
@@ -258,29 +245,20 @@ impl Workspace {
     /// First-run helper: when no Among Us path is configured yet, try to
     /// auto-detect the installation in the background so launching works out
     /// of the box, and tell the user either way.
-    fn first_run_detect_game(window: &mut Window, cx: &mut Context<Self>) {
+    fn first_run_detect_game(cx: &mut Context<Self>) {
         if !app_settings::get(cx).game.among_us_path.trim().is_empty() {
             return;
         }
-        let window_handle = window.window_handle();
         let detection = app_settings::detect_among_us(cx);
         cx.spawn(async move |_, cx| {
             let detection = detection.await.ok().flatten();
-            let _ = window_handle.update(cx, |_, window, cx| match detection {
-                Some((path, _)) => {
-                    window.push_notification(
-                        Notification::success(
-                            t!("notify.among_us_detected", path = path).to_string(),
-                        ),
-                        cx,
-                    );
-                }
-                None => {
-                    window.push_notification(
-                        Notification::warning(t!("notify.among_us_not_found").to_string()),
-                        cx,
-                    );
-                }
+            cx.update(|cx| match detection {
+                Some((path, _)) => toast(
+                    Severity::Success,
+                    t!("notify.among_us_detected", path = path),
+                    cx,
+                ),
+                None => toast(Severity::Warning, t!("notify.among_us_not_found"), cx),
             });
         })
         .detach();
@@ -290,14 +268,9 @@ impl Workspace {
     /// left some under `dev.allofus.starlight`, offer to migrate them. The
     /// offer repeats on later launches until the user migrates or creates a
     /// profile of their own — it disappears on its own either way.
-    fn offer_legacy_migration(
-        library: Entity<LibraryView>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn offer_legacy_migration(library: Entity<LibraryView>, cx: &mut Context<Self>) {
         use crate::backend::services::migration_service;
 
-        let window_handle = window.window_handle();
         cx.spawn(async move |_, cx| {
             let pending = cx
                 .background_executor()
@@ -315,22 +288,22 @@ impl Workspace {
             if pending == 0 {
                 return;
             }
-            let _ = window_handle.update(cx, |_, window, cx| {
-                let notification =
-                    Notification::info(t!("migrate.offer", count = pending,).to_string())
-                        .title(t!("migrate.title"))
-                        .autohide(false)
-                        .action(move |_, _window, cx| {
-                            let library = library.clone();
-                            Button::new("migrate-profiles")
-                                .primary()
-                                .label(t!("migrate.action"))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    Self::run_legacy_migration(library.clone(), window, cx);
-                                    this.dismiss(window, cx);
-                                }))
-                        });
-                window.push_notification(notification, cx);
+            cx.update(|cx| {
+                Toast::new(Severity::Info, t!("migrate.offer", count = pending))
+                    .title(t!("migrate.title"))
+                    .key("migrate")
+                    .sticky()
+                    .action(move |_| {
+                        let library = library.clone();
+                        Button::new("migrate-profiles")
+                            .primary()
+                            .label(t!("migrate.action"))
+                            .on_click(move |_, _, cx| {
+                                overlay::dismiss_toast("migrate", cx);
+                                Self::run_legacy_migration(library.clone(), cx);
+                            })
+                    })
+                    .show(cx);
             });
         })
         .detach();
@@ -338,37 +311,30 @@ impl Workspace {
 
     /// Run the migration on the background executor, then report the result
     /// and refresh the library list.
-    fn run_legacy_migration(library: Entity<LibraryView>, window: &mut Window, cx: &mut App) {
+    fn run_legacy_migration(library: Entity<LibraryView>, cx: &mut App) {
         use crate::backend::services::migration_service;
 
-        let window_handle = window.window_handle();
         cx.spawn(async move |cx| {
             let result = cx
                 .background_executor()
                 .spawn(async { migration_service::migrate_legacy_profiles() })
                 .await;
-            let _ = window_handle.update(cx, |_, window, cx| match result {
+            cx.update(|cx| match result {
                 Ok(count) => {
-                    window.push_notification(
-                        Notification::success(t!("migrate.done", count = count).to_string()),
-                        cx,
-                    );
+                    toast(Severity::Success, t!("migrate.done", count = count), cx);
                     library.update(cx, |library, cx| library.refresh(cx));
                 }
                 Err(e) => {
                     warn!("legacy profile migration failed: {e}");
-                    window.push_notification(
-                        Notification::error(t!("migrate.failed", error = e).to_string()),
-                        cx,
-                    );
+                    toast(Severity::Error, t!("migrate.failed", error = e), cx);
                 }
             });
         })
         .detach();
     }
 
-    /// Reload the most-recently-launched profile (for the title-bar launch
-    /// button). `get_profiles` returns profiles sorted by last-launched first,
+    /// Reload the most-recently-launched profile (for the quick
+    /// launch). `get_profiles` returns profiles sorted by last-launched first,
     /// so the first one that has actually been launched is the target.
     fn reload_last_launched(cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
@@ -387,13 +353,12 @@ impl Workspace {
 
     /// Run the update check a few seconds after startup, so it doesn't
     /// compete with the initial UI render.
-    fn check_for_update_on_startup(window: &mut Window, cx: &mut Context<Self>) {
-        let window_handle = window.window_handle();
+    fn check_for_update_on_startup(cx: &mut Context<Self>) {
         cx.spawn(async move |_, cx| {
             cx.background_executor()
                 .timer(std::time::Duration::from_secs(3))
                 .await;
-            let _ = window_handle.update(cx, |_, window, cx| updater::check(window, cx));
+            cx.update(updater::check);
         })
         .detach();
     }
@@ -457,14 +422,14 @@ impl Workspace {
         cx.notify();
     }
 
-    /// The sidebar tab to highlight: the nearest top-level section at or behind
+    /// The navigation tab to highlight: the nearest top-level section at or behind
     /// the current page (so a mod detail opened from Explore keeps Explore lit).
     fn active_tab(&self) -> Option<Tab> {
         self.history[..=self.cursor]
             .iter()
             .rev()
             .find_map(|p| match p {
-                Page::Home => Some(Tab::Home),
+                Page::News => Some(Tab::News),
                 Page::Explore => Some(Tab::Explore),
                 Page::Library | Page::LibraryDetail(_) => Some(Tab::Library),
                 Page::Servers => Some(Tab::Servers),
@@ -474,24 +439,10 @@ impl Workspace {
             })
     }
 
-    fn current_title(&self, cx: &App) -> SharedString {
-        match self.current() {
-            Page::Home => t!("nav.home").into(),
-            Page::Explore => t!("nav.explore").into(),
-            Page::Library => t!("nav.library").into(),
-            Page::Servers => t!("nav.servers").into(),
-            Page::Lobbies => t!("nav.lobbies").into(),
-            Page::Settings => t!("nav.settings").into(),
-            Page::ModDetail(v) => v.read(cx).title(),
-            Page::LibraryDetail(v) => v.read(cx).title(),
-            Page::NewsDetail(v) => v.read(cx).title(),
-        }
-    }
-
     fn switch_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
         let already_here = matches!(
             (self.current(), tab),
-            (Page::Home, Tab::Home)
+            (Page::News, Tab::News)
                 | (Page::Explore, Tab::Explore)
                 | (Page::Library, Tab::Library)
                 | (Page::Servers, Tab::Servers)
@@ -502,7 +453,7 @@ impl Workspace {
             return;
         }
         let page = match tab {
-            Tab::Home => Page::Home,
+            Tab::News => Page::News,
             Tab::Explore => Page::Explore,
             Tab::Library => Page::Library,
             Tab::Servers => Page::Servers,
@@ -512,170 +463,82 @@ impl Workspace {
         self.navigate(page, cx);
     }
 
-    fn menu_item(&self, tab: Tab, cx: &mut Context<Self>) -> SidebarMenuItem {
-        SidebarMenuItem::new(tab.label())
-            .icon(tab.icon())
-            .active(self.active_tab() == Some(tab))
+    fn nav_item(&self, tab: Tab, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let active = self.active_tab() == Some(tab);
+        let (fg, ring) = (theme.foreground, theme.ring);
+        let hover = theme.secondary;
+        div()
+            .id(tab.icon().path())
+            .role(Role::Tab)
+            .aria_label(tab.label())
+            .aria_selected(active)
+            .tab_index(0)
+            .cursor_pointer()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(10.0))
+            .h(px(36.0))
+            .px_3()
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .font_weight(FontWeight::MEDIUM)
+            .map(|el| {
+                if active {
+                    el.bg(theme.secondary).text_color(fg)
+                } else {
+                    el.text_color(theme.muted_foreground)
+                }
+            })
+            // Kept on the active item as well: gpui only tracks the pointer
+            // leaving an element while it has a hover style.
+            .hover(move |s| s.bg(hover).text_color(fg))
+            .focus_visible(move |s| s.border_color(ring))
+            .child(Icon::new(tab.icon()))
+            .child(tab.label())
             .on_click(cx.listener(move |this, _, _window, cx| this.switch_tab(tab, cx)))
     }
 
-    /// Sidebar plus its drag handle. The sidebar itself is sized `w_full` so it
-    /// fills the rail we size here — giving it an explicit pixel width instead
-    /// would route it through gpui-component's 200ms width transition, which
-    /// can't keep up with a drag.
-    fn render_sidebar(
-        &self,
-        theme: &gpui_kit::component::Theme,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let width = sidebar_layout_width(self.sidebar_width);
-
-        div()
-            .relative()
-            .h_full()
-            .flex_shrink_0()
-            .w(px(width))
-            .child(self.render_sidenav(cx))
-            .child(
-                // Straddles the sidebar's right border so the grab area covers
-                // it from both sides.
-                div()
-                    .id("sidebar-resize-handle")
-                    .absolute()
-                    .top_0()
-                    .right(px(-3.0))
-                    .h_full()
-                    .w(px(6.0))
-                    .cursor_col_resize()
-                    .when(self.sidebar_resizing, |this| {
-                        this.child(
-                            div()
-                                .absolute()
-                                .top_0()
-                                .bottom_0()
-                                .left(px(2.0))
-                                .w_px()
-                                .bg(theme.primary),
-                        )
-                    })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _window, cx| {
-                            this.sidebar_resizing = true;
-                            cx.notify();
-                        }),
-                    ),
-            )
-    }
-
-    /// Full-window layer that owns the pointer during a drag, so the sidebar
-    /// keeps following the cursor once it leaves the handle.
-    fn render_sidebar_resize_capture(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .id("sidebar-resize-capture")
-            .absolute()
-            .inset_0()
-            .cursor_col_resize()
-            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
-                // The sidebar is flush against the window's left edge, so the
-                // cursor's x is the width the user is asking for.
-                let width = f32::from(event.position.x).clamp(0.0, SIDEBAR_MAX_WIDTH);
-                if width != this.sidebar_width {
-                    this.sidebar_width = width;
-                    cx.notify();
-                }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _, _window, cx| this.finish_sidebar_resize(cx)),
-            )
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|this, _, _window, cx| this.finish_sidebar_resize(cx)),
-            )
-    }
-
-    /// End a drag and persist the result. The dragged width is stored rather
-    /// than the collapsed flag, so icon mode survives a restart as "the user
-    /// left it narrow".
-    fn finish_sidebar_resize(&mut self, cx: &mut Context<Self>) {
-        if !self.sidebar_resizing {
-            return;
-        }
-        self.sidebar_resizing = false;
-        let width = self.sidebar_width;
-        app_settings::update(cx, |s| s.sidebar_width = width);
-        cx.notify();
-    }
-
-    fn render_sidenav(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let collapsed = self.sidebar_width < SIDEBAR_COLLAPSE_WIDTH;
-        let show_wordmark = self.sidebar_width >= SIDEBAR_WORDMARK_WIDTH;
-
-        // Three stages as the sidebar narrows: full header, then the star
-        // alone with the nav labels still readable, then the icon rail.
-        let header = if collapsed {
-            // The 48px rail leaves ~32px inside the paddings, so use a smaller
-            // icon and center it instead of the default space-between.
-            SidebarHeader::new().p_0().justify_center().child(
-                Icon::new(AppIcon::Starlight)
-                    .size(px(22.0))
-                    .text_color(rgb(0xffc107)),
-            )
-        } else {
-            SidebarHeader::new()
-                .child(
-                    Icon::new(AppIcon::Starlight)
-                        .size(px(28.0))
-                        .text_color(rgb(0xffc107)),
-                )
-                .when(show_wordmark, |this| {
-                    this.child(
-                        div()
-                            .text_xl()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(cx.theme().foreground)
-                            .child("Starlight"),
-                    )
-                })
-        };
-
-        Sidebar::new("starlight-sidebar")
-            .w_full()
-            .collapsible(SidebarCollapsible::Icon)
-            .collapsed(collapsed)
-            .header(header)
-            .child(
-                SidebarMenu::new()
-                    .child(self.menu_item(Tab::Home, cx))
-                    .child(self.menu_item(Tab::Explore, cx))
-                    .child(self.menu_item(Tab::Library, cx))
-                    .child(self.menu_item(Tab::Servers, cx))
-                    .child(self.menu_item(Tab::Lobbies, cx))
-                    .child(self.menu_item(Tab::Settings, cx)),
-            )
-    }
-
-    /// Back/forward navigation controls plus the current page title, shown in
-    /// the custom title bar (replacing the per-page back buttons).
-    fn render_nav(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
+    /// The strip along the top: the brand, back and forward, and the window's
+    /// own buttons. All around those it moves the window.
+    fn render_title_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let [left, right] = caption_buttons(window, cx);
+        title_bar(div().id("title-bar"))
             .flex()
+            .flex_none()
             .items_center()
-            .gap_1()
+            .w_full()
+            .h(TITLE_BAR_HEIGHT)
+            .when(cfg!(target_os = "macos") && !window.is_fullscreen(), |el| {
+                el.pl(px(MACOS_CAPTION_WIDTH))
+            })
+            .children(left.map(no_drag))
             .child(
-                // The title bar treats a left mouse-down as the start of a window
-                // drag; stop propagation here so clicks reach the nav buttons.
                 div()
                     .flex()
+                    .flex_none()
                     .items_center()
-                    .gap_1()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .gap_2()
+                    .px_4()
+                    .child(img(LOGO).size(px(24.0)))
+                    .child(
+                        div()
+                            .text_size(px(16.0))
+                            .font_weight(FontWeight::BOLD)
+                            .child("Starlight"),
+                    ),
+            )
+            .child(
+                no_drag(div())
+                    .flex()
+                    .flex_none()
                     .child(
                         Button::new("nav-back")
                             .ghost()
                             .small()
-                            .icon(Icon::new(IconName::ArrowLeft))
+                            .icon(IconName::ArrowLeft)
                             .tooltip(t!("titlebar.back"))
                             .disabled(!self.can_go_back())
                             .on_click(cx.listener(|this, _, _window, cx| this.go_back(cx))),
@@ -684,74 +547,79 @@ impl Workspace {
                         Button::new("nav-forward")
                             .ghost()
                             .small()
-                            .icon(Icon::new(IconName::ArrowRight))
+                            .icon(IconName::ArrowRight)
                             .tooltip(t!("titlebar.forward"))
                             .disabled(!self.can_go_forward())
                             .on_click(cx.listener(|this, _, _window, cx| this.go_forward(cx))),
                     ),
             )
-            .child(
-                div()
-                    .ml_1()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(self.current_title(cx)),
+            .child(div().flex_1())
+            .children(right.map(no_drag))
+    }
+
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w(px(SIDEBAR_WIDTH))
+            .p_2()
+            .gap_1()
+            .children(
+                [
+                    Tab::Library,
+                    Tab::Explore,
+                    Tab::Servers,
+                    Tab::Lobbies,
+                    Tab::News,
+                ]
+                .map(|tab| self.nav_item(tab, cx)),
+            )
+            .child(div().flex_1())
+            .child(self.nav_item(Tab::Settings, cx))
+            .children(
+                self.render_quick_launch(cx)
+                    .map(|button| div().flex().flex_col().pt_1().child(button)),
             )
     }
 
-    /// Title-bar action button: a red "Stop" while any game is running,
-    /// otherwise "Launch <profile>" for the most recently launched profile
-    /// (hidden until something has been launched).
-    fn render_launch(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let button = if self.running_count > 0 {
-            let label = if self.running_count > 1 {
-                t!("titlebar.stop_count", count = self.running_count).to_string()
-            } else {
-                t!("common.stop").to_string()
-            };
-            Button::new("titlebar-launch")
-                .danger()
-                .small()
-                .icon(Icon::new(IconName::Close))
-                .label(label)
-                .on_click(cx.listener(|this, _, _window, cx| this.stop_all(cx)))
-        } else {
-            let name = self.last_launched.as_ref()?.name.clone();
-            Button::new("titlebar-launch")
-                .primary()
-                .small()
-                .icon(Icon::new(IconName::Play))
-                .label(t!("titlebar.launch", name = name))
-                .on_click(cx.listener(|this, _, window, cx| this.launch_last(window, cx)))
-        };
+    /// Launches the last played profile again, or stops whatever is running.
+    /// Hidden until something has been launched.
+    fn render_quick_launch(&self, cx: &mut Context<Self>) -> Option<Button> {
+        let button = Button::new("quick-launch");
+        if self.running_count > 0 {
+            return Some(
+                button
+                    .danger()
+                    .icon(IconName::Stop)
+                    .label(t!("titlebar.stop_count", count = self.running_count))
+                    .on_click(cx.listener(|this, _, _window, cx| this.stop_all(cx))),
+            );
+        }
+        let name = &self.last_launched.as_ref()?.name;
         Some(
-            // Same drag-swallowing guard as the nav buttons (see render_nav).
-            div()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(button),
+            button
+                .primary()
+                .icon(IconName::Play)
+                .label(t!("titlebar.launch", name = name))
+                .on_click(cx.listener(|this, _, _window, cx| this.launch_last(cx))),
         )
     }
 
     /// Launch the most recently launched profile (modded) in the background,
-    /// surfacing failures as a notification.
-    fn launch_last(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// surfacing failures as a toast.
+    fn launch_last(&mut self, cx: &mut Context<Self>) {
         let Some(profile) = self.last_launched.clone() else {
             return;
         };
-        let window_handle = window.window_handle();
         cx.spawn(async move |_this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move { launch_service::launch_modded_for_profile(profile) })
                 .await;
             if let Err(e) = result {
-                warn!("Title-bar launch failed: {e}");
-                let _ = window_handle.update(cx, |_, window, cx| {
-                    window.push_notification(
-                        Notification::error(t!("titlebar.launch_failed", error = e).to_string()),
-                        cx,
-                    );
-                });
+                warn!("quick launch failed: {e}");
+                cx.update(|cx| toast(Severity::Error, t!("titlebar.launch_failed", error = e), cx));
             }
         })
         .detach();
@@ -772,7 +640,7 @@ impl Workspace {
     fn render_content(&self) -> AnyElement {
         let style = StyleRefinement::default().size_full();
         match self.current() {
-            Page::Home => self.home.clone().cached(style).into_any_element(),
+            Page::News => self.news.clone().cached(style).into_any_element(),
             Page::Explore => self.explore.clone().cached(style).into_any_element(),
             Page::Library => self.library.clone().cached(style).into_any_element(),
             Page::Servers => self.servers.clone().cached(style).into_any_element(),
@@ -793,7 +661,7 @@ impl Workspace {
             DeepLink::AddServer(server) => {
                 self.switch_tab(Tab::Servers, cx);
                 self.servers
-                    .update(cx, |view, cx| view.add_from_deep_link(*server, window, cx));
+                    .update(cx, |view, cx| view.add_from_deep_link(*server, cx));
             }
             // Launching a profile never reaches the UI.
             DeepLink::LaunchProfile(profile_id) => {
@@ -804,8 +672,6 @@ impl Workspace {
 
     fn open_mod(&mut self, mod_id: String, window: &mut Window, cx: &mut Context<Self>) {
         let detail = cx.new(|cx| ModDetailView::new(mod_id, cx));
-        // Re-render the title bar when the mod finishes loading (title updates).
-        cx.observe(&detail, |_, _, cx| cx.notify()).detach();
         cx.subscribe_in(
             &detail,
             window,
@@ -826,8 +692,6 @@ impl Workspace {
 
     fn open_profile(&mut self, profile_id: String, window: &mut Window, cx: &mut Context<Self>) {
         let detail = cx.new(|cx| LibraryDetailView::new(profile_id, window, cx));
-        // Keep the title bar in sync once the profile loads (title updates).
-        cx.observe(&detail, |_, _, cx| cx.notify()).detach();
         cx.subscribe(&detail, |this, _, ev: &LibraryDetailEvent, cx| match ev {
             // The detail view closes itself after deleting its profile; drop it
             // from history rather than leaving a dangling "not found" page.
@@ -842,19 +706,27 @@ impl Workspace {
 }
 
 impl Render for Workspace {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-
         let show_stars = app_settings::get(cx).show_stars_background;
 
-        div()
+        let content = div()
             .flex()
             .flex_col()
-            .size_full()
             .relative()
+            .track_focus(&self.focus)
+            .font_family(theme.font.clone())
             .text_color(theme.foreground)
             .text_size(px(14.0))
-            .bg(theme.background)
+            .line_height(gpui::relative(1.45))
+            // Raleway's own figures dance around the baseline.
+            .font_features(FontFeatures(Arc::new(vec![("lnum".into(), 1)])))
+            // The title bar and the sidebar; the page has its own background.
+            .bg(theme.card)
+            .on_action(|_: &overlay::FocusNext, window, cx| overlay::move_focus(false, window, cx))
+            .on_action(|_: &overlay::FocusPrevious, window, cx| {
+                overlay::move_focus(true, window, cx)
+            })
             // Mouse "back"/"forward" side buttons navigate like a browser.
             .on_mouse_down(
                 MouseButton::Navigate(NavigationDirection::Back),
@@ -864,43 +736,35 @@ impl Render for Workspace {
                 MouseButton::Navigate(NavigationDirection::Forward),
                 cx.listener(|this, _, _window, cx| this.go_forward(cx)),
             )
-            // Behind everything else. The sidebar and title bar are
-            // transparent (see theme::apply), so the stars show through the
-            // chrome; the content area paints over them.
-            .when(show_stars, |el| {
-                el.child(div().absolute().inset_0().child(self.stars.clone()))
-            })
-            // Draggable custom title bar: window move + min/max/close controls,
-            // app-wide back/forward navigation, the current page title, and a
-            // quick-launch button for the last launched profile.
-            .child(
-                TitleBar::new()
-                    .child(self.render_nav(cx))
-                    .children(self.render_launch(cx)),
-            )
+            .child(self.render_title_bar(window, cx))
             .child(
                 div()
                     .flex()
                     .flex_1()
-                    .min_h(px(0.0))
-                    .w_full()
-                    .overflow_hidden()
-                    .child(self.render_sidebar(&theme, cx))
+                    .min_h_0()
+                    .child(self.render_sidebar(cx))
                     .child(
                         div()
+                            .relative()
                             .flex_1()
+                            .min_w_0()
                             .h_full()
+                            .border_t_1()
+                            .border_l_1()
+                            .border_color(theme.border)
+                            // The stars drift past the edges.
                             .overflow_hidden()
-                            // Opaque: hides the starfield behind the page
-                            // content, leaving stars visible only in the
-                            // title bar and sidebar chrome (like upstream).
+                            .rounded_tl(px(14.0))
+                            .rounded_br(bottom_right_radius(window))
                             .bg(theme.background)
+                            // Behind the page.
+                            .when(show_stars, |el| {
+                                el.child(div().absolute().inset_0().child(self.stars.clone()))
+                            })
                             .child(self.render_content()),
                     ),
             )
-            // Last child so it sits above the page while a drag is in flight.
-            .when(self.sidebar_resizing, |el| {
-                el.child(self.render_sidebar_resize_capture(cx))
-            })
+            .child(overlay::layer(cx));
+        window_frame(content, window, cx)
     }
 }

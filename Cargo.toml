@@ -9,9 +9,15 @@ edition = "2024"
 rust-version = "1.95.0"
 
 [dependencies]
-gpui-kit = { version = "1.2", features = ["tree-sitter-markdown"] }
-tree-sitter = "0.27"
-tree-sitter-md = "0.5"
+gpui = "0.3"
+gpui_platform = { version = "0.3", features = [
+  "font-kit",
+  "runtime_shaders",
+  "wayland",
+  "x11",
+] }
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+unicode-segmentation = "1.13"
 rust-i18n = "4.2"
 log = "0.4"
 env_logger = "0.11"
@@ -48,7 +54,7 @@ image = { version = "0.25", default-features = false, features = [
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
 
-# Debuginfo is what makes this tree expensive: gpui + gpui-component + windows
+# Debuginfo is what makes this tree expensive: gpui + windows
 # generate hundreds of MB of it each, and every byte costs codegen time, link
 # time and disk. Dependencies are never stepped through here, so they get none;
 # our own code keeps line tables, which is all the panic backtraces in

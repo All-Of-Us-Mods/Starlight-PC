@@ -6,8 +6,10 @@
 mod icon_dialog;
 mod installation_picker;
 
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use gpui::{
+    AnyElement, App, Context, Entity, EventEmitter, ExternalPaths, Focusable as _, FontWeight,
+    PathPromptOptions, Render, Task, Window, black, div, prelude::*, px, white,
+};
 use log::warn;
 use rust_i18n::t;
 
@@ -16,7 +18,6 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use crate::backend::api;
 use crate::backend::events::{self, BackendEvent};
 use crate::backend::services::bepinex_service::{BepInExProgress, BepInExTargetType};
 use crate::backend::services::launch_service;
@@ -29,23 +30,19 @@ use crate::backend::services::profile_shortcut_service;
 use crate::backend::state::game_runtime;
 use crate::backend::state::mod_catalog_cache;
 use crate::settings as app_settings;
+use crate::theme::{ActiveTheme as _, Theme};
+use crate::ui::button::Button;
+use crate::ui::controls::{
+    Alert, CARD_RADIUS, Severity, card, empty_state, progress, pulsing, skeleton, switch,
+};
 use crate::ui::file_drop;
 use crate::ui::format;
-use crate::ui::icon::AppIcon;
+use crate::ui::icon::{Icon, IconName};
+use crate::ui::input::{Input, TextInput};
 use crate::ui::log_panel::LogPanel;
-use crate::ui::profile_icon::{icon_placeholder, profile_icon};
-use crate::views::{empty_state, page_root};
-use gpui_kit::component::ActiveTheme;
-use gpui_kit::component::alert::Alert;
-use gpui_kit::component::avatar::Avatar;
-use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
-use gpui_kit::component::dialog::{DialogAction, DialogButtonProps, DialogClose, DialogFooter};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::progress::Progress;
-use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::skeleton::Skeleton;
-use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Disableable, Icon, IconName, Sizable, WindowExt};
+use crate::ui::overlay::{close_dialog, confirm_danger, open_dialog};
+use crate::ui::profile_icon::{mod_thumbnail, profile_icon, thumbnail};
+use crate::views::{muted, page, section_header};
 
 use icon_dialog::IconDialogState;
 
@@ -65,7 +62,6 @@ pub struct LibraryDetailView {
     launch_error: Option<String>,
     /// Success/info message (e.g. "Exported profile to …"); rendered non-red.
     notice: Option<String>,
-    rename_dialog: Option<Entity<InputState>>,
     /// 0–100 while an export is running; `None` otherwise.
     export_progress: Option<f64>,
     pub(super) icon_dialog: Option<IconDialogState>,
@@ -108,7 +104,6 @@ impl LibraryDetailView {
             bep_progress: None,
             launch_error: None,
             notice: None,
-            rename_dialog: None,
             export_progress: None,
             icon_dialog: None,
             running_count: game_runtime::current_state().profile_count(&profile_id),
@@ -166,14 +161,6 @@ impl LibraryDetailView {
         });
 
         view
-    }
-
-    /// Title shown in the app title bar — the profile name once loaded.
-    pub fn title(&self) -> SharedString {
-        match &self.state {
-            LoadState::Loaded(profile) => profile.name.clone().into(),
-            _ => t!("profile.fallback_title").into(),
-        }
     }
 
     pub(super) fn spawn_load(&mut self, cx: &mut Context<Self>) {
@@ -373,34 +360,15 @@ impl LibraryDetailView {
 
     /// Ask before removing a mod from the profile — deleting its files can't
     /// be undone from here.
-    fn confirm_delete_mod(
-        &mut self,
-        target: ModRef,
-        display: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn confirm_delete_mod(&mut self, target: ModRef, display: String, cx: &mut Context<Self>) {
         let view = cx.entity();
-        window.open_alert_dialog(cx, move |alert, _window, cx| {
-            let view = view.clone();
-            let target = target.clone();
-            alert
-                .icon(Icon::new(IconName::TriangleAlert).text_color(cx.theme().danger))
-                .title(t!("profile.remove_mod_title"))
-                .description(t!("profile.remove_mod_desc", name = display).to_string())
-                .button_props(
-                    DialogButtonProps::default()
-                        .ok_variant(ButtonVariant::Danger)
-                        .ok_text(t!("profile.remove"))
-                        .cancel_text(t!("common.cancel"))
-                        .show_cancel(true),
-                )
-                .on_ok(move |_, _window, cx| {
-                    let target = target.clone();
-                    view.update(cx, |this, cx| this.delete_mod(target, cx));
-                    true
-                })
-        });
+        confirm_danger(
+            t!("profile.remove_mod_title"),
+            t!("profile.remove_mod_desc", name = display),
+            t!("profile.remove"),
+            cx,
+            move |cx| view.update(cx, |this, cx| this.delete_mod(target.clone(), cx)),
+        );
     }
 
     fn delete_mod(&mut self, target: ModRef, cx: &mut Context<Self>) {
@@ -481,30 +449,19 @@ impl LibraryDetailView {
 
     /// Deleting a profile wipes its mods and logs, so it goes through a
     /// confirmation first.
-    fn confirm_delete_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn confirm_delete_profile(&mut self, cx: &mut Context<Self>) {
         let name = match &self.state {
             LoadState::Loaded(profile) => profile.name.clone(),
             _ => t!("profile.this_profile").to_string(),
         };
         let view = cx.entity();
-        window.open_alert_dialog(cx, move |alert, _window, cx| {
-            let view = view.clone();
-            alert
-                .icon(Icon::new(IconName::TriangleAlert).text_color(cx.theme().danger))
-                .title(t!("profile.delete_title"))
-                .description(t!("profile.delete_desc", name = name).to_string())
-                .button_props(
-                    DialogButtonProps::default()
-                        .ok_variant(ButtonVariant::Danger)
-                        .ok_text(t!("common.delete"))
-                        .cancel_text(t!("common.cancel"))
-                        .show_cancel(true),
-                )
-                .on_ok(move |_, _window, cx| {
-                    view.update(cx, |this, cx| this.delete_profile(cx));
-                    true
-                })
-        });
+        confirm_danger(
+            t!("profile.delete_title"),
+            t!("profile.delete_desc", name = name),
+            t!("common.delete"),
+            cx,
+            move |cx| view.update(cx, |this, cx| this.delete_profile(cx)),
+        );
     }
 
     fn delete_profile(&mut self, cx: &mut Context<Self>) {
@@ -528,85 +485,33 @@ impl LibraryDetailView {
     }
 
     fn open_rename_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let name = match &self.state {
-            LoadState::Loaded(profile) => profile.name.clone(),
-            _ => String::new(),
+        let LoadState::Loaded(profile) = &self.state else {
+            return;
         };
-        let state = cx.new(|cx| {
-            let mut s =
-                InputState::new(window, cx).placeholder(t!("library.profile_name").to_string());
-            s.set_value(name, window, cx);
-            s
+        let name = profile.name.clone();
+        let input = cx.new(|cx| {
+            TextInput::new(window, cx)
+                .placeholder(|| t!("library.profile_name"))
+                .with_value(name)
         });
-        state.read(cx).focus_handle(cx).focus(window, cx);
-        cx.subscribe_in(
-            &state,
-            window,
-            |this, state, event: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { .. } = event {
-                    let name = state.read(cx).value().to_string();
-                    this.submit_rename(name, cx);
-                    // An empty name is rejected and leaves the state in place;
-                    // only a submit that took closes the dialog.
-                    if this.rename_dialog.is_none() {
-                        window.close_dialog(cx);
-                    }
-                }
-            },
-        )
-        .detach();
-        // Kept here so the dialog builder can read the typed name back out.
-        self.rename_dialog = Some(state.clone());
         let view = cx.entity();
-        window.open_dialog(cx, move |dialog, _window, _cx| {
-            let input = state.clone();
-            let on_ok = view.clone();
-            let on_close = view.clone();
+        open_dialog(Some(input.focus_handle(cx)), cx, move |dialog, _, cx| {
+            let (view, name) = (view.clone(), input.clone());
             dialog
                 .title(t!("profile.rename_title"))
-                .w(px(420.0))
+                .width(400.0)
                 .child(Input::new(&input))
-                .footer(
-                    DialogFooter::new()
-                        .child(
-                            DialogClose::new()
-                                .child(Button::new("rename-cancel").label(t!("common.cancel"))),
-                        )
-                        .child(
-                            DialogAction::new().child(
-                                Button::new("rename-confirm")
-                                    .primary()
-                                    .label(t!("common.save")),
-                            ),
-                        ),
-                )
-                .on_ok(move |_, _window, cx| {
-                    on_ok.update(cx, |this, cx| {
-                        if let Some(input) = this.rename_dialog.clone() {
-                            let name = input.read(cx).value().to_string();
-                            this.submit_rename(name, cx);
-                        }
-                        // Stays open while the name is still empty.
-                        this.rename_dialog.is_none()
-                    })
+                .confirm(t!("common.save"), move |_, cx| {
+                    let name = name.read(cx).value().trim().to_string();
+                    close_dialog(cx);
+                    view.update(cx, |this, cx| this.rename(name, cx));
                 })
-                .on_close(move |_, _window, cx| {
-                    on_close.update(cx, |this, cx| {
-                        this.rename_dialog = None;
-                        cx.notify();
-                    });
-                })
+                .disabled(input.read(cx).value().trim().is_empty())
         });
-        cx.notify();
     }
 
-    fn submit_rename(&mut self, name: String, cx: &mut Context<Self>) {
+    fn rename(&mut self, name: String, cx: &mut Context<Self>) {
         let id = self.profile_id.clone();
-        let name = name.trim().to_string();
-        if name.is_empty() {
-            return;
-        }
-        self.rename_dialog = None;
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -776,172 +681,140 @@ impl Render for LibraryDetailView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
 
-        let body: AnyElement = match &self.state {
-            LoadState::Loading => div()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .child(Skeleton::new().w_1_3().h(px(28.0)).rounded_md())
-                .child(Skeleton::new().w_2_3().h_4().rounded_md())
-                .child(Skeleton::new().w_1_2().h_4().rounded_md())
-                .child(Skeleton::new().w_full().h(px(120.0)).rounded_lg())
-                .into_any_element(),
-            LoadState::NotFound => {
-                Alert::error("profile-not-found", t!("profile.not_found").to_string())
-                    .into_any_element()
-            }
-            LoadState::Failed(e) => Alert::error(
-                "profile-load-failed",
-                t!("common.failed", error = e).to_string(),
-            )
-            .into_any_element(),
-            LoadState::Loaded(profile) => {
-                // Each section is built by a helper so its (large) element
-                // temporaries live in that helper's stack frame, not all in
-                // render()'s — one flat frame overflows the stack in debug
-                // builds on Windows.
-                let profile = profile.clone();
-                let hero = self.render_hero(&profile, &theme, cx);
-                let mods_section = self.render_mods_section(&profile, &theme, cx);
-                let danger_zone = self.render_danger_zone(&theme, cx);
-                let has_log = self.log_panel.read(cx).has_content();
-
+        let content = match &self.state {
+            LoadState::Loading => page("library-detail-page").child(pulsing(
                 div()
                     .flex()
                     .flex_col()
                     .gap_4()
+                    .child(
+                        skeleton(&theme)
+                            .w_full()
+                            .h(px(190.0))
+                            .rounded(px(CARD_RADIUS)),
+                    )
+                    .child(skeleton(&theme).w_1_4().h(px(18.0)))
+                    .child(
+                        skeleton(&theme)
+                            .w_full()
+                            .h(px(160.0))
+                            .rounded(px(CARD_RADIUS)),
+                    ),
+            )),
+            LoadState::NotFound => {
+                page("library-detail-page").child(Alert::error(t!("profile.not_found")))
+            }
+            LoadState::Failed(e) => {
+                page("library-detail-page").child(Alert::error(t!("common.failed", error = e)))
+            }
+            LoadState::Loaded(profile) => {
+                // Each section is built by a helper so its (large) element
+                // temporaries live in that helper's stack frame, not all in
+                // render()'s: one flat frame overflows the stack in debug
+                // builds on Windows.
+                let profile = profile.clone();
+                let hero = self.render_hero(&profile, &theme, cx);
+                let messages = self.render_messages(&theme, cx);
+                let mods_section = self.render_mods_section(&profile, &theme, cx);
+                let danger_zone = self.render_danger_zone(&theme, cx);
+                let has_log = self.log_panel.read(cx).has_content();
+                page("library-detail-page")
                     .child(hero)
+                    .children(messages)
                     .child(mods_section)
-                    .children(has_log.then(|| self.log_panel.clone().into_any_element()))
+                    .children(has_log.then(|| self.log_panel.clone()))
                     .child(danger_zone)
-                    .into_any_element()
             }
         };
 
-        page_root("library-detail-page", &theme)
-            .gap_4()
+        let hover = theme.primary.opacity(0.05);
+        div()
+            .id("library-detail-drop")
+            .size_full()
             // Dropping plugin .dlls anywhere on the page adds them to this profile.
-            .drag_over::<ExternalPaths>({
-                let hover = theme.accent;
-                move |style, _, _, _| style.bg(hover)
-            })
+            .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(hover))
             .on_drop(cx.listener(|this, dropped: &ExternalPaths, _window, cx| {
                 this.on_drop(dropped.paths(), cx);
             }))
-            // Chained after the drop handlers: the scrollbar wrapper is no
-            // longer a stateful element, so `on_drop` has to come first.
-            .overflow_y_scrollbar()
-            .children(self.export_progress.map(|p| {
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div().text_sm().text_color(theme.muted_foreground).child(
-                            t!("profile.exporting", percent = format!("{p:.0}")).to_string(),
-                        ),
-                    )
-                    .child(Progress::new("export-progress").value(p as f32))
-            }))
-            .child(body)
+            .child(content)
     }
 }
 
 impl LibraryDetailView {
-    /// Top-right hero action: Install BepInEx until it's present, then
+    /// The hero's main action: Install BepInEx until it's present, then
     /// Launch / Stop. `None` while an install is in flight (the progress row
     /// covers that state).
     fn render_primary_controls(
         &self,
         // `Some` when BepInEx must be (re)installed before launching.
         install_label: Option<Cow<'static, str>>,
-        installing: bool,
         installation_available: bool,
-        theme: &gpui_kit::component::Theme,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        // Pending launches count as running: Stop cancels them too.
-        let running = self.running_count;
-        let allow_multi = app_settings::get(cx).allow_multi_instance_launch;
-
-        if installing {
-            None
-        } else if let Some(label) = install_label {
-            Some(
+        if self.bep_progress.is_some() {
+            return None;
+        }
+        if let Some(label) = install_label {
+            return Some(
                 Button::new("install-bepinex")
                     .primary()
                     .large()
-                    .icon(Icon::new(AppIcon::Download))
+                    .icon(IconName::Download)
                     .label(label)
                     .disabled(!installation_available)
                     .on_click(cx.listener(|this, _, _window, cx| this.install_bepinex(cx)))
                     .into_any_element(),
-            )
-        } else {
-            let mut row = div()
-                .flex()
-                .gap_2()
-                .items_center()
-                .justify_end()
-                .flex_nowrap();
-            if running == 0 {
-                row = row.child(
-                    Button::new("launch")
-                        .success()
-                        .large()
-                        .icon(Icon::new(IconName::Play))
-                        .label(t!("lobbies.launch"))
-                        .disabled(!installation_available)
-                        .on_click(cx.listener(|this, _, _window, cx| this.launch(cx))),
-                );
-            } else {
-                let stop_label = if running > 1 {
-                    t!("titlebar.stop_count", count = running).to_string()
-                } else {
-                    t!("common.stop").to_string()
-                };
-                let stop_btn = Button::new("stop")
-                    .danger()
-                    .large()
-                    .icon(Icon::new(IconName::Close))
-                    .label(stop_label)
-                    .on_click(cx.listener(|this, _, _window, cx| this.stop(cx)));
-                if allow_multi {
-                    row = row.child(
-                        div()
-                            .text_sm()
-                            .text_color(theme.muted_foreground)
-                            .child(t!("profile.instances_running", count = running).to_string()),
-                    );
-                    row = row.child(
-                        Button::new("launch-another")
-                            .success()
-                            .large()
-                            .icon(Icon::new(IconName::Play))
-                            .label(t!("profile.launch_another"))
-                            .disabled(!installation_available)
-                            .on_click(cx.listener(|this, _, _window, cx| this.launch(cx))),
-                    );
-                }
-                row = row.child(stop_btn);
-            }
-            Some(row.into_any_element())
+            );
         }
+        // Pending launches count as running: Stop cancels them too.
+        let running = self.running_count;
+        let launch = |label| {
+            Button::new("launch")
+                .large()
+                .icon(IconName::Play)
+                .label(label)
+                .disabled(!installation_available)
+                .on_click(cx.listener(|this, _, _window, cx| this.launch(cx)))
+        };
+        let row = div().flex().flex_none().items_center().gap_2();
+        if running == 0 {
+            return Some(
+                row.child(launch(t!("lobbies.launch")).primary())
+                    .into_any_element(),
+            );
+        }
+        let allow_multi = app_settings::get(cx).allow_multi_instance_launch;
+        Some(
+            row.children(allow_multi.then(|| launch(t!("profile.launch_another"))))
+                .child(
+                    Button::new("stop")
+                        .danger()
+                        .large()
+                        .icon(IconName::Stop)
+                        .label(if running > 1 {
+                            t!("titlebar.stop_count", count = running)
+                        } else {
+                            t!("common.stop")
+                        })
+                        .on_click(cx.listener(|this, _, _window, cx| this.stop(cx))),
+                )
+                .into_any_element(),
+        )
     }
 
-    /// Quiet toolbar of secondary profile actions shown at the bottom of the
-    /// hero card. Rename and icon editing live inline on the hero itself,
-    /// revealed on hover.
+    /// Quiet toolbar of secondary profile actions at the bottom of the hero.
+    /// Rename and icon editing live inline on the hero itself.
     fn render_manage_buttons(&self, cx: &mut Context<Self>) -> AnyElement {
         let manage_buttons = div()
             .flex()
-            .gap_1()
+            .flex_1()
             .flex_wrap()
+            .gap_1()
             .child(
                 Button::new("open-profile-folder-action")
                     .ghost()
                     .small()
-                    .icon(Icon::new(IconName::FolderOpen))
+                    .icon(IconName::FolderOpen)
                     .label(t!("profile.open_folder"))
                     .on_click(cx.listener(|this, _, _window, cx| {
                         this.open_profile_folder(cx);
@@ -951,7 +824,7 @@ impl LibraryDetailView {
                 Button::new("export-profile-action")
                     .ghost()
                     .small()
-                    .icon(Icon::new(IconName::HardDrive))
+                    .icon(IconName::Archive)
                     .label(t!("profile.export_zip"))
                     .on_click(cx.listener(|this, _, _window, cx| {
                         this.export_profile(cx);
@@ -963,7 +836,7 @@ impl LibraryDetailView {
             Button::new("create-shortcut-action")
                 .ghost()
                 .small()
-                .icon(Icon::new(IconName::ExternalLink))
+                .icon(IconName::ExternalLink)
                 .label(t!("profile.desktop_shortcut"))
                 .on_click(cx.listener(|this, _, _window, cx| {
                     this.create_desktop_shortcut(cx);
@@ -973,10 +846,78 @@ impl LibraryDetailView {
         manage_buttons.into_any_element()
     }
 
+    fn render_title(
+        &self,
+        profile: &ProfileEntry,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let running = self.running_count;
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .flex_1()
+            .min_w(px(180.0))
+            .child(
+                div()
+                    .group("profile-name-area")
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(26.0))
+                            .line_height(px(34.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(profile.name.clone()),
+                    )
+                    .child(
+                        Button::new("rename-profile")
+                            .ghost()
+                            .small()
+                            .icon(IconName::Pencil)
+                            .tooltip(t!("profile.rename_title"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_rename_dialog(window, cx);
+                            })),
+                    ),
+            )
+            .child(if running > 0 {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_size(px(13.0))
+                    .text_color(theme.success)
+                    .child(div().size(px(7.0)).rounded_full().bg(theme.success))
+                    .child(t!("profile.instances_running", count = running).to_string())
+            } else {
+                muted(
+                    t!(
+                        "library.last_launched",
+                        when = format::last_launched(profile.last_launched_at),
+                    ),
+                    theme,
+                )
+            })
+            .child(muted(
+                t!(
+                    "profile.played",
+                    time = format::play_time(profile.total_play_time)
+                ),
+                theme,
+            ))
+            .into_any_element()
+    }
+
     fn render_hero(
         &self,
         profile: &ProfileEntry,
-        theme: &gpui_kit::component::Theme,
+        theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let settings = app_settings::get(cx);
@@ -997,188 +938,258 @@ impl LibraryDetailView {
                     .to_string()
                 }),
             ),
-            BepInExStatus::Ready | BepInExStatus::MissingInstallation => (None, None),
+            BepInExStatus::MissingInstallation => {
+                (None, Some(t!("profile.missing_install").to_string()))
+            }
+            BepInExStatus::Ready => (None, None),
         };
-        let installing = self.bep_progress.is_some();
-        let primary_controls = self.render_primary_controls(
-            install_label,
-            installing,
-            !missing_installation,
-            theme,
-            cx,
-        );
+        let pick_installation = settings.show_installation_controls || missing_installation;
+        let primary_controls =
+            self.render_primary_controls(install_label, !missing_installation, cx);
+        let title = self.render_title(profile, theme, cx);
         let manage_buttons = self.render_manage_buttons(cx);
 
-        let launch_err = self.launch_error.clone().map(|msg| {
-            Alert::error("profile-launch-error", msg)
-                .small()
-                .on_close(cx.listener(|this, _, _window, cx| {
-                    this.launch_error = None;
-                    cx.notify();
-                }))
-        });
-
-        let notice = self.notice.clone().map(|msg| {
-            Alert::success("profile-notice", msg)
-                .small()
-                .on_close(cx.listener(|this, _, _window, cx| {
-                    this.notice = None;
-                    cx.notify();
-                }))
-        });
-
-        let progress_row = self.bep_progress.as_ref().map(|p| {
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(theme.muted_foreground)
-                        .child(format!("{} — {:.0}%", p.message, p.progress)),
-                )
-                .child(Progress::new("bep-progress").value(p.progress as f32))
-        });
-
-        let title_col = div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .flex_1()
-            .min_w_0()
+        let icon = div()
+            .group("profile-icon-area")
+            .relative()
+            .flex_none()
+            .child(profile_icon(profile, 104.0, cx))
             .child(
+                // Revealed on hover; hidden, it takes no clicks.
                 div()
-                    .id("profile-name-area")
-                    .group("profile-name-area")
+                    .id("profile-icon-edit")
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(14.0))
+                    .bg(black().opacity(0.55))
+                    .cursor_pointer()
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .min_w_0()
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_rename_dialog(window, cx);
-                    }))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .text_2xl()
-                            .font_weight(FontWeight::BOLD)
-                            .truncate()
-                            .child(profile.name.clone()),
-                    )
-                    .child(
-                        // Affordance only — the whole name area is the click
-                        // target. Revealed on hover.
-                        div()
-                            .flex_none()
-                            .invisible()
-                            .group_hover("profile-name-area", |s| s.visible())
-                            .child(
-                                Icon::new(AppIcon::Pencil)
-                                    .small()
-                                    .text_color(theme.muted_foreground),
-                            ),
-                    ),
-            )
+                    .justify_center()
+                    .invisible()
+                    .group_hover("profile-icon-area", |s| s.visible())
+                    .on_click(cx.listener(|this, _, _window, cx| this.open_icon_dialog(cx)))
+                    // White reads on the dark scrim regardless of theme.
+                    .child(Icon::new(IconName::Pencil).size(20.0).color(white())),
+            );
+
+        card(theme)
+            .rounded(px(CARD_RADIUS))
+            .flex()
+            .flex_none()
+            .flex_col()
             .child(
-                div().text_sm().text_color(theme.muted_foreground).child(
-                    t!(
-                        "profile.played",
-                        time = format::play_time(profile.total_play_time)
-                    )
-                    .to_string(),
-                ),
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_5()
+                    .p_5()
+                    .child(icon)
+                    .child(title)
+                    .children(primary_controls),
             )
             .children(warning.map(|warning| {
                 div()
-                    .mt_1()
+                    .px_5()
+                    .pb_4()
+                    .child(Alert::new(Severity::Warning, warning))
+            }))
+            .children(self.bep_progress.as_ref().map(|p| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .px_5()
+                    .pb_5()
+                    .child(muted(format!("{} · {:.0}%", p.message, p.progress), theme))
+                    .child(progress("bep-progress", Some(p.progress as f32), theme))
+            }))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .child(manage_buttons)
+                    .when(pick_installation, |el| {
+                        el.child(muted(t!("profile.launch_using"), theme))
+                            .child(self.installation_picker(profile, cx))
+                    }),
+            )
+            .into_any_element()
+    }
+
+    /// What the last action came to, and how far a running export is.
+    fn render_messages(&self, theme: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let exporting = self.export_progress.map(|p| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(muted(
+                    t!("profile.exporting", percent = format!("{p:.0}")),
+                    theme,
+                ))
+                .child(progress("export-progress", Some(p as f32), theme))
+                .into_any_element()
+        });
+        let error = self.launch_error.clone().map(|message| {
+            Alert::error(message)
+                .on_close(
+                    "profile-error-close",
+                    cx.listener(|this, _, _window, cx| {
+                        this.launch_error = None;
+                        cx.notify();
+                    }),
+                )
+                .into_any_element()
+        });
+        let notice = self.notice.clone().map(|message| {
+            Alert::new(Severity::Success, message)
+                .on_close(
+                    "profile-notice-close",
+                    cx.listener(|this, _, _window, cx| {
+                        this.notice = None;
+                        cx.notify();
+                    }),
+                )
+                .into_any_element()
+        });
+        [exporting, error, notice].into_iter().flatten().collect()
+    }
+
+    fn mod_rows(&self, profile: &ProfileEntry) -> Vec<ModRow> {
+        let catalog = profile.mods.iter().map(|m| ModRow {
+            target: ModRef::Catalog(m.mod_id.clone()),
+            name: mod_display_name(m, &self.mod_names),
+            file_note: None,
+            version: m.version.clone(),
+            file: m.file.clone(),
+            enabled: m.enabled,
+            update: self
+                .mod_latest_versions
+                .get(&m.mod_id)
+                .filter(|latest| {
+                    m.enabled && mod_catalog_cache::is_version_outdated(&m.version, latest)
+                })
+                .map(|latest| (m.mod_id.clone(), latest.clone())),
+            updating: self.updating_mods.contains(&m.mod_id),
+        });
+        let custom = profile.custom_mods.iter().map(|m| ModRow {
+            target: ModRef::Custom(m.file.clone()),
+            name: m.display_name().to_string(),
+            // The metadata name can be shared, e.g. by a native library's
+            // helper DLLs.
+            file_note: m.name.is_some().then(|| m.file_name().to_string()),
+            version: m
+                .version
+                .clone()
+                .unwrap_or_else(|| t!("profile.custom_mod").to_string()),
+            file: Some(m.file.clone()),
+            enabled: m.enabled,
+            update: None,
+            updating: false,
+        });
+        catalog.chain(custom).collect()
+    }
+
+    fn render_mod_row(
+        &self,
+        ix: usize,
+        m: ModRow,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let icon = match &m.target {
+            ModRef::Catalog(id) => mod_thumbnail(id, 38.0, cx).into_any_element(),
+            ModRef::Custom(_) => thumbnail(None, IconName::Puzzle, 38.0, cx).into_any_element(),
+        };
+        let version = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .text_size(px(12.5))
+            .text_color(theme.muted_foreground)
+            .child(m.version)
+            .children(m.update.as_ref().map(|(_, latest)| {
+                div()
                     .flex()
                     .items_center()
                     .gap_1()
-                    .text_xs()
-                    .text_color(theme.warning)
-                    .child(Icon::new(IconName::TriangleAlert).xsmall())
-                    .child(warning)
-            }));
-
+                    .child(Icon::new(IconName::ArrowRight).size(12.0))
+                    .child(div().text_color(theme.info).child(latest.clone()))
+            }))
+            .children(
+                m.file_note
+                    .map(|file| div().min_w_0().truncate().child(format!("· {file}"))),
+            );
+        let updating = m.updating;
+        let (target, name) = (m.target, m.name.clone());
+        let toggle_view = cx.entity();
         div()
             .flex()
-            .flex_col()
-            .gap_4()
-            .p_5()
-            .rounded_lg()
-            .bg(theme.secondary)
-            .border_1()
-            .border_color(theme.border)
+            .items_center()
+            .gap_3()
+            .px_4()
+            .py(px(10.0))
+            .when(ix > 0, |el| el.border_t_1().border_color(theme.border))
+            .child(div().when(!m.enabled, |el| el.opacity(0.45)).child(icon))
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap_4()
-                    .flex_wrap()
+                    .flex_1()
+                    .min_w_0()
+                    .when(!m.enabled, |el| el.opacity(0.55))
                     .child(
                         div()
-                            .group("profile-icon-area")
-                            .relative()
-                            .flex_none()
-                            .child(profile_icon(profile, 80.0, cx))
-                            .child(
-                                // Revealed on hover; hidden, it takes no clicks.
-                                div()
-                                    .id("profile-icon-edit")
-                                    .absolute()
-                                    .inset_0()
-                                    .rounded_md()
-                                    .bg(black().opacity(0.55))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .invisible()
-                                    .group_hover("profile-icon-area", |s| s.visible())
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_icon_dialog(window, cx);
-                                    }))
-                                    // White reads on the dark scrim
-                                    // regardless of image or theme.
-                                    .child(Icon::new(AppIcon::Pencil).text_color(white())),
-                            ),
+                            .truncate()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(m.name.clone()),
                     )
-                    .child(title_col)
-                    .children(primary_controls.map(|c| div().flex_none().child(c))),
+                    .child(version),
             )
-            .when(
-                app_settings::get(cx).show_installation_controls || missing_installation,
-                |hero| {
-                    hero.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(t!("profile.launch_using").to_string())
-                            .child(self.installation_picker(profile, cx)),
-                    )
-                },
-            )
-            .children(progress_row)
-            .children(missing_installation.then(|| {
-                Alert::error(
-                    "profile-missing-installation",
-                    t!("profile.missing_install").to_string(),
-                )
-                .small()
+            .children(m.update.map(|update| {
+                Button::new(("mod-update", ix))
+                    .small()
+                    .icon(IconName::Download)
+                    .label(if updating {
+                        t!("profile.updating_mod")
+                    } else {
+                        t!("profile.update_mod")
+                    })
+                    .loading(updating)
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        this.update_mods(vec![update.clone()], cx)
+                    }))
             }))
-            .children(launch_err)
-            .children(notice)
-            // Secondary profile actions live in a quiet toolbar under a
-            // divider so the launch action above stays the focal point.
+            // Mods imported without a known filename can't be toggled on disk.
+            .children(m.file.map(|file| {
+                switch(
+                    ("mod-toggle", ix),
+                    m.name,
+                    m.enabled,
+                    updating,
+                    cx,
+                    move |enabled, _, cx| {
+                        toggle_view
+                            .update(cx, |this, cx| this.toggle_mod(file.clone(), enabled, cx))
+                    },
+                )
+            }))
             .child(
-                div()
-                    .pt_3()
-                    .border_t_1()
-                    .border_color(theme.border)
-                    .child(manage_buttons),
+                Button::new(("mod-delete", ix))
+                    .ghost()
+                    .small()
+                    .icon(IconName::Trash)
+                    .tooltip(t!("profile.remove_mod_title"))
+                    .disabled(updating)
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        this.confirm_delete_mod(target.clone(), name.clone(), cx)
+                    })),
             )
             .into_any_element()
     }
@@ -1186,325 +1197,101 @@ impl LibraryDetailView {
     fn render_mods_section(
         &self,
         profile: &ProfileEntry,
-        theme: &gpui_kit::component::Theme,
+        theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let mod_names = self.mod_names.clone();
-        let latest_versions = self.mod_latest_versions.clone();
-        let updates: Vec<(String, String)> = profile
-            .mods
-            .iter()
-            .filter_map(|installed| {
-                if !installed.enabled {
-                    return None;
-                }
-                latest_versions.get(&installed.mod_id).and_then(|latest| {
-                    mod_catalog_cache::is_version_outdated(&installed.version, latest)
-                        .then(|| (installed.mod_id.clone(), latest.clone()))
-                })
-            })
-            .collect();
-        let outdated_count = updates.len();
+        let rows = self.mod_rows(profile);
+        let updates: Vec<(String, String)> =
+            rows.iter().filter_map(|row| row.update.clone()).collect();
         let updating_all = !self.updating_mods.is_empty();
-        {
-            let rows: Vec<ModRow> = profile
-                .mods
-                .iter()
-                .map(|m| ModRow {
-                    target: ModRef::Catalog(m.mod_id.clone()),
-                    name: mod_display_name(m, &mod_names),
-                    file_note: None,
-                    version: m.version.clone(),
-                    thumbnail: Some(api::mod_thumbnail_url(&m.mod_id)),
-                    file: m.file.clone(),
-                    enabled: m.enabled,
-                    update: latest_versions
-                        .get(&m.mod_id)
-                        .filter(|latest| {
-                            m.enabled && mod_catalog_cache::is_version_outdated(&m.version, latest)
-                        })
-                        .map(|latest| (m.mod_id.clone(), latest.clone())),
-                    updating: self.updating_mods.contains(&m.mod_id),
-                })
-                .chain(profile.custom_mods.iter().map(|m| {
-                    ModRow {
-                        target: ModRef::Custom(m.file.clone()),
-                        name: m.display_name().to_string(),
-                        // The metadata name can be shared, e.g. by a native
-                        // library's helper DLLs.
-                        file_note: m.name.is_some().then(|| m.file_name().to_string()),
-                        version: m
-                            .version
-                            .clone()
-                            .unwrap_or_else(|| t!("profile.custom_mod").to_string()),
-                        thumbnail: None,
-                        file: Some(m.file.clone()),
-                        enabled: m.enabled,
-                        update: None,
-                        updating: false,
-                    }
-                }))
-                .collect();
-            let mod_count = rows.len();
-            let entries: Vec<AnyElement> = rows
-                .into_iter()
-                .enumerate()
-                .map(|(ix, m)| {
-                    let is_last = ix + 1 == mod_count;
-                    let name_color = if m.enabled {
-                        theme.foreground
+        let header = section_header(t!("profile.mods_heading", count = rows.len()))
+            .children((!updates.is_empty()).then(|| {
+                Button::new("update-all-mods")
+                    .primary()
+                    .small()
+                    .icon(IconName::Download)
+                    .label(if updating_all {
+                        t!("profile.updating_all_mods")
                     } else {
-                        theme.muted_foreground
-                    };
-                    let updating = m.updating;
-                    // Custom mods fall back to the placeholder icon.
-                    let thumbnail = Avatar::new()
-                        .with_size(px(32.0))
-                        .rounded_md()
-                        .placeholder(icon_placeholder(IconName::File, cx))
-                        .when_some(m.thumbnail, |this, src| this.src(src));
-                    let version: AnyElement = match m.update.as_ref() {
-                        Some((_, latest)) => div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .flex_none()
-                            .text_sm()
-                            .text_color(theme.muted_foreground)
-                            .child(m.version)
-                            .child(Icon::new(IconName::ArrowRight).xsmall())
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(name_color)
-                                    .child(latest.clone()),
-                            )
-                            .into_any_element(),
-                        None => div()
-                            .flex_none()
-                            .text_sm()
-                            .text_color(theme.muted_foreground)
-                            .child(m.version)
-                            .into_any_element(),
-                    };
-                    let group = SharedString::from(format!("mod-row-{ix}"));
-                    let mut row = div()
-                        .group(group.clone())
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .px_3()
-                        .py_2()
-                        .hover({
-                            let hover_bg = theme.accent;
-                            move |s| s.bg(hover_bg)
-                        });
-                    if !is_last {
-                        row = row.border_b_1().border_color(theme.border);
-                    }
-                    let (target, name) = (m.target, m.name.clone());
-                    row.child(thumbnail)
-                        .child(
-                            div()
-                                .min_w_0()
-                                .flex_1()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(name_color)
-                                        .child(m.name),
-                                )
-                                .children(m.file_note.map(|file| {
-                                    div()
-                                        .invisible()
-                                        .group_hover(group, |s| s.visible())
-                                        .min_w_0()
-                                        .flex_1()
-                                        .truncate()
-                                        .text_size(px(10.0))
-                                        .text_color(theme.muted_foreground)
-                                        .child(file)
-                                })),
-                        )
-                        .child(version)
-                        .children(m.update.map(|update| {
-                            Button::new(SharedString::from(format!("mod-update-{ix}")))
-                                .ghost()
-                                .small()
-                                .icon(Icon::new(AppIcon::Download))
-                                .label(if updating {
-                                    t!("profile.updating_mod")
-                                } else {
-                                    t!("profile.update_mod")
-                                })
-                                .loading(updating)
-                                .on_click(cx.listener(move |this, _, _window, cx| {
-                                    this.update_mods(vec![update.clone()], cx)
-                                }))
-                        }))
-                        // Mods imported without a known filename can't be toggled on disk.
-                        .children(m.file.map(|file| {
-                            Switch::new(SharedString::from(format!("mod-toggle-{ix}")))
-                                .checked(m.enabled)
-                                .disabled(updating)
-                                .on_click(cx.listener(move |this, checked: &bool, _window, cx| {
-                                    this.toggle_mod(file.clone(), *checked, cx)
-                                }))
-                        }))
-                        .child(
-                            Button::new(SharedString::from(format!("mod-delete-{ix}")))
-                                .ghost()
-                                .icon(Icon::new(IconName::Delete))
-                                .tooltip(t!("profile.remove_mod_title"))
-                                .disabled(updating)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.confirm_delete_mod(
-                                        target.clone(),
-                                        name.clone(),
-                                        window,
-                                        cx,
-                                    )
-                                })),
-                        )
-                        .into_any_element()
-                })
-                .collect();
-            let list: AnyElement = if entries.is_empty() {
-                empty_state(t!("profile.no_mods")).into_any_element()
-            } else {
-                div().children(entries).into_any_element()
-            };
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(section_heading(
-                            t!("profile.mods_heading", count = mod_count).as_ref(),
-                        ))
-                        .child(
-                            div()
-                                .flex()
-                                .gap_2()
-                                .children((outdated_count > 0).then(|| {
-                                    let updates = updates.clone();
-                                    Button::new("update-all-mods")
-                                        .primary()
-                                        .icon(Icon::new(AppIcon::Download))
-                                        .label(if updating_all {
-                                            t!("profile.updating_all_mods").to_string()
-                                        } else {
-                                            t!("profile.update_all_mods", count = outdated_count,)
-                                                .to_string()
-                                        })
-                                        .loading(updating_all)
-                                        .on_click(cx.listener(move |this, _, _window, cx| {
-                                            this.update_mods(updates.clone(), cx)
-                                        }))
-                                }))
-                                .child(
-                                    Button::new("install-mods")
-                                        .icon(Icon::new(AppIcon::Compass))
-                                        .label(t!("profile.install_mods"))
-                                        .on_click(cx.listener(|_, _, _window, cx| {
-                                            cx.emit(LibraryDetailEvent::OpenExplore)
-                                        })),
-                                )
-                                .child(
-                                    Button::new("add-custom-mod")
-                                        .icon(Icon::new(IconName::Plus))
-                                        .label(t!("profile.add_dll"))
-                                        .on_click(cx.listener(|this, _, _window, cx| {
-                                            this.add_custom_mods(cx)
-                                        })),
-                                ),
-                        ),
-                )
-                .child(
-                    div()
-                        .rounded_lg()
-                        .bg(theme.secondary)
-                        .border_1()
-                        .border_color(theme.border)
-                        // Clip row hover backgrounds to the rounded corners.
-                        .overflow_hidden()
-                        .child(list),
-                )
-                .into_any_element()
-        }
-    }
-
-    fn render_danger_zone(
-        &self,
-        theme: &gpui_kit::component::Theme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let delete_controls = Button::new("delete-profile")
-            .danger()
-            .outline()
-            .icon(Icon::new(IconName::Delete))
-            .label(t!("profile.delete_profile"))
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.confirm_delete_profile(window, cx);
-            }));
-
+                        t!("profile.update_all_mods", count = updates.len())
+                    })
+                    .loading(updating_all)
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        this.update_mods(updates.clone(), cx)
+                    }))
+            }))
+            .child(
+                Button::new("install-mods")
+                    .small()
+                    .icon(IconName::Compass)
+                    .label(t!("profile.install_mods"))
+                    .on_click(
+                        cx.listener(|_, _, _window, cx| cx.emit(LibraryDetailEvent::OpenExplore)),
+                    ),
+            )
+            .child(
+                Button::new("add-custom-mod")
+                    .small()
+                    .icon(IconName::Plus)
+                    .label(t!("profile.add_dll"))
+                    .on_click(cx.listener(|this, _, _window, cx| this.add_custom_mods(cx))),
+            );
+        let list = if rows.is_empty() {
+            card(theme).child(empty_state(IconName::Puzzle, t!("profile.no_mods"), theme))
+        } else {
+            card(theme).children(
+                rows.into_iter()
+                    .enumerate()
+                    .map(|(ix, row)| self.render_mod_row(ix, row, theme, cx)),
+            )
+        };
         div()
             .flex()
             .flex_col()
-            .gap_2()
-            .child(section_heading(t!("profile.danger_zone").as_ref()))
+            .gap_3()
+            .child(header)
+            .child(list)
+            .into_any_element()
+    }
+
+    fn render_danger_zone(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(section_header(t!("profile.danger_zone")))
             .child(
-                div()
-                    .rounded_lg()
-                    .bg(theme.secondary)
-                    .border_1()
-                    .border_color(theme.danger.alpha(0.45))
+                card(theme)
+                    .border_color(theme.danger.opacity(0.35))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_4()
                     .px_4()
                     .py_3()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .flex_wrap()
                     .child(
                         div()
                             .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
+                            .min_w(px(200.0))
                             .child(
                                 div()
                                     .font_weight(FontWeight::MEDIUM)
                                     .child(t!("profile.delete_this_profile").to_string()),
                             )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(theme.muted_foreground)
-                                    .child(t!("profile.delete_this_profile_desc").to_string()),
-                            ),
+                            .child(muted(t!("profile.delete_this_profile_desc"), theme)),
                     )
-                    .child(delete_controls),
+                    .child(
+                        Button::new("delete-profile")
+                            .danger()
+                            .icon(IconName::Trash)
+                            .label(t!("profile.delete_profile"))
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.confirm_delete_profile(cx);
+                            })),
+                    ),
             )
             .into_any_element()
     }
-}
-
-fn section_heading(text: &str) -> impl IntoElement {
-    div()
-        .text_sm()
-        .font_weight(FontWeight::SEMIBOLD)
-        .child(text.to_string())
 }
 
 /// What a row's delete button removes: a catalog mod by id, a custom mod by
@@ -1522,7 +1309,6 @@ struct ModRow {
     /// The plugin file, shown beside a name that isn't derived from it.
     file_note: Option<String>,
     version: String,
-    thumbnail: Option<String>,
     /// Without one the mod can't be toggled on disk.
     file: Option<String>,
     enabled: bool,
