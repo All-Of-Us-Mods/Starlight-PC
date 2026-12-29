@@ -31,20 +31,6 @@ impl GamePlatform {
         GamePlatform::Itch,
     ];
 
-    /// Stable id, matching the serialized form.
-    pub fn id(self) -> &'static str {
-        match self {
-            GamePlatform::Steam => "steam",
-            GamePlatform::Epic => "epic",
-            GamePlatform::Xbox => "xbox",
-            GamePlatform::Itch => "itch",
-        }
-    }
-
-    pub fn from_id(id: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|platform| platform.id() == id)
-    }
-
     pub fn display_name(self) -> &'static str {
         match self {
             GamePlatform::Steam => "Steam",
@@ -83,11 +69,6 @@ fn default_true() -> bool {
     true
 }
 
-/// Sidebar width in pixels. Below `crate::workspace::SIDEBAR_COLLAPSE_WIDTH`
-/// the sidebar renders as an icon rail — see `crate::workspace`.
-fn default_sidebar_width() -> f32 {
-    175.0
-}
 /// Name of the JSON theme applied on startup when settings don't name one.
 /// Themes are resolved by name against `crate::theme`'s registry.
 fn default_theme_name() -> String {
@@ -99,7 +80,7 @@ fn default_language() -> String {
     "en".to_string()
 }
 
-#[derive(Default, Debug, Clone, Serialize, Deserialize)]
+#[derive(Default, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LinuxRunnerKind {
     Wine,
@@ -146,9 +127,6 @@ pub struct AppSettings {
     /// When overlay scrollbars fade in.
     #[serde(default)]
     pub scrollbar_visibility: ScrollbarVisibility,
-    /// Width the user dragged the sidebar to; drives icon mode when small.
-    #[serde(default = "default_sidebar_width")]
-    pub sidebar_width: f32,
     /// Which releases the self-updater offers (see `update_service`).
     #[serde(default)]
     pub release_channel: ReleaseChannel,
@@ -180,7 +158,6 @@ impl Default for AppSettings {
             language: default_language(),
             show_stars_background: true,
             scrollbar_visibility: ScrollbarVisibility::default(),
-            sidebar_width: default_sidebar_width(),
             release_channel: ReleaseChannel::default(),
         }
     }

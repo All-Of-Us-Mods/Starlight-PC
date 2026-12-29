@@ -33,6 +33,11 @@ pub fn http_client(
         .build()?)
 }
 
+/// The client for fetching files, whose size makes a total timeout useless.
+pub fn file_client() -> AppResult<reqwest::blocking::Client> {
+    http_client(CONNECT_TIMEOUT, STALL_TIMEOUT)
+}
+
 /// Stream `url` into `dest_path`, creating parent dirs, reporting
 /// `(downloaded, total)` per chunk. Optionally sends one extra header and
 /// hashes the body into `hasher` as it goes.
@@ -56,7 +61,7 @@ where
         fs::create_dir_all(parent)?;
     }
 
-    let client = http_client(CONNECT_TIMEOUT, STALL_TIMEOUT)?;
+    let client = file_client()?;
     let mut partial = Partial {
         file: File::create(dest_path)?,
         hasher,

@@ -36,7 +36,6 @@ cargo clippy --all-targets -- -D warnings && cargo test  # What CI runs
 ## Tech Stack
 
 - **UI**: [GPUI](https://www.gpui.rs/) (the Rust UI framework from [Zed](https://zed.dev/))
-- **Components**: [GPUI Kit](https://github.com/longbridge/gpui-kit)
 - **HTTP**: [reqwest](https://github.com/seanmonstar/reqwest) (with rustls)
 
 ## Disclaimer

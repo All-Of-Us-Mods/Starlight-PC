@@ -5,7 +5,7 @@
 //! `.recv().await` on gpui's background executor.
 
 use async_broadcast::{InactiveReceiver, Receiver, Sender, broadcast};
-use gpui_kit::Context;
+use gpui::Context;
 use std::sync::LazyLock;
 
 use crate::backend::deeplink::DeepLink;

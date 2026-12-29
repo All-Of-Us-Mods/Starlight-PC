@@ -1,4 +1,7 @@
-use gpui_kit::*;
+use gpui::{
+    AnyElement, Context, Entity, Focusable as _, FontWeight, Render, SharedString, Window, div,
+    prelude::*, px,
+};
 use log::warn;
 use rust_i18n::t;
 use serde_json::Value;
@@ -7,18 +10,16 @@ use crate::backend::api::{self, Server};
 use crate::backend::deeplink::ServerLink;
 use crate::backend::error::AppResult;
 use crate::backend::services::region_service::{self, RegionInfo};
-use crate::ui::icon::AppIcon;
-use crate::views::{empty_state, page_root, section_label};
-use gpui_kit::component::ActiveTheme;
-use gpui_kit::component::alert::Alert;
-use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
-use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::dialog::{DialogAction, DialogButtonProps, DialogClose, DialogFooter};
-use gpui_kit::component::form::{field, v_form};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::skeleton::Skeleton;
-use gpui_kit::component::{Icon, IconName, Sizable, WindowExt};
+use crate::theme::{ActiveTheme as _, Theme};
+use crate::ui::button::Button;
+use crate::ui::controls::{
+    Alert, CARD_RADIUS, Severity, card, checkbox, empty_state, pulsing, skeleton,
+};
+use crate::ui::icon::IconName;
+use crate::ui::input::{Input, TextInput};
+use crate::ui::overlay::{close_dialog, confirm_danger, open_dialog};
+use crate::ui::profile_icon::thumbnail;
+use crate::views::{muted, page, page_header, section_header};
 
 pub struct ServersView {
     state: LoadState,
@@ -36,9 +37,9 @@ pub struct ServersView {
 
 /// Inputs for the add / edit server modal.
 struct CustomServerInput {
-    name: Entity<InputState>,
-    address: Entity<InputState>,
-    port: Entity<InputState>,
+    name: Entity<TextInput>,
+    address: Entity<TextInput>,
+    port: Entity<TextInput>,
     dtls: bool,
     error: Option<String>,
     /// The region being edited as it was loaded, or `None` when adding one.
@@ -144,12 +145,7 @@ impl ServersView {
 
     /// Add the server described by a `starlight://servers/add` link. Same path
     /// as the "Add custom server" dialog, minus the dialog.
-    pub fn add_from_deep_link(
-        &mut self,
-        link: ServerLink,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn add_from_deep_link(&mut self, link: ServerLink, cx: &mut Context<Self>) {
         // `host` and `editable` have nowhere to live: user servers are stored
         // as Among Us regions (`regionInfo.json`), which has no field for
         // either. Logged so a link author can see they arrived.
@@ -165,7 +161,7 @@ impl ServersView {
         self.notice = None;
         // A link arriving mid-add/edit wins: drop the half-filled dialog.
         if self.custom_dialog.take().is_some() {
-            window.close_dialog(cx);
+            close_dialog(cx);
         }
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -203,34 +199,18 @@ impl ServersView {
     }
 
     /// Ask before removing a region: a custom one's address is gone with it.
-    fn confirm_remove_region(
-        &mut self,
-        region: Value,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn confirm_remove_region(&mut self, region: Value, cx: &mut Context<Self>) {
         let view = cx.entity();
-        window.open_alert_dialog(cx, move |alert, _window, cx| {
-            let view = view.clone();
-            let region = region.clone();
-            let name = region_service::region_name(&region);
-            alert
-                .icon(Icon::new(IconName::TriangleAlert).text_color(cx.theme().danger))
-                .title(t!("servers.remove_title"))
-                .description(t!("servers.remove_desc", name = name).to_string())
-                .button_props(
-                    DialogButtonProps::default()
-                        .ok_variant(ButtonVariant::Danger)
-                        .ok_text(t!("profile.remove"))
-                        .cancel_text(t!("common.cancel"))
-                        .show_cancel(true),
-                )
-                .on_ok(move |_, _window, cx| {
-                    let region = region.clone();
-                    view.update(cx, |this, cx| this.remove_region(region, cx));
-                    true
-                })
-        });
+        confirm_danger(
+            t!("servers.remove_title"),
+            t!(
+                "servers.remove_desc",
+                name = region_service::region_name(&region)
+            ),
+            t!("profile.remove"),
+            cx,
+            move |cx| view.update(cx, |this, cx| this.remove_region(region.clone(), cx)),
+        );
     }
 
     fn remove_region(&mut self, region: Value, cx: &mut Context<Self>) {
@@ -271,32 +251,17 @@ impl ServersView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let name = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder(t!("servers.my_server").to_string())
-                .default_value(fields.name)
-        });
-        let address = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("au-eu.example.com")
-                .default_value(fields.address)
-        });
-        let port = cx.new(|cx| InputState::new(window, cx).default_value(fields.port.to_string()));
-        name.read(cx).focus_handle(cx).focus(window, cx);
-        // Enter submits from any of the three fields, like the profile dialogs.
-        // The subscriptions die with these inputs when the dialog is replaced.
-        for input in [&name, &address, &port] {
-            cx.subscribe_in(input, window, |this, _, event: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { .. } = event {
-                    this.submit_custom(cx);
-                    // A rejected submit keeps its error on screen.
-                    if this.custom_dialog.is_none() {
-                        window.close_dialog(cx);
-                    }
-                }
+        let mut input = |placeholder: SharedString, value: String| {
+            cx.new(|cx| {
+                TextInput::new(window, cx)
+                    .placeholder(move || placeholder.clone())
+                    .with_value(value)
             })
-            .detach();
-        }
+        };
+        let name = input(t!("servers.my_server").into(), fields.name);
+        let address = input("au-eu.example.com".into(), fields.address);
+        let port = input(t!("servers.port").into(), fields.port.to_string());
+        let focus = name.focus_handle(cx);
         self.custom_dialog = Some(CustomServerInput {
             name,
             address,
@@ -306,98 +271,68 @@ impl ServersView {
             editing,
         });
 
-        // The dialog lives in the window's dialog layer, above the page and its
-        // scroll container. It outlives a single render, so its fields are read
-        // back out of the view every frame rather than captured once.
         let view = cx.entity();
-        window.open_dialog(cx, move |dialog, _window, cx| {
-            let view = view.clone();
+        open_dialog(Some(focus), cx, move |dialog, _, cx| {
+            // Rebuilt every frame, so its fields are read back out of the view
+            // rather than captured once.
             let Some(state) = view.read(cx).custom_dialog.as_ref() else {
                 return dialog;
             };
-            let (name, address, port, dtls, error, editing) = (
-                state.name.clone(),
-                state.address.clone(),
-                state.port.clone(),
-                state.dtls,
-                state.error.clone(),
-                state.editing.is_some(),
-            );
-            let on_toggle = view.clone();
-            let on_ok = view.clone();
-            let on_close = view.clone();
+            let field = |label: SharedString, input: &Entity<TextInput>| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(div().font_weight(FontWeight::MEDIUM).child(label))
+                    .child(Input::new(input))
+            };
+            let (on_toggle, on_save, on_cancel) = (view.clone(), view.clone(), view.clone());
+            let editing = state.editing.is_some();
             dialog
                 .title(if editing {
                     t!("servers.edit_title")
                 } else {
                     t!("servers.add_title")
                 })
-                .w(px(420.0))
+                .width(440.0)
+                .child(field(t!("servers.name").into(), &state.name))
                 .child(
-                    v_form()
-                        .child(
-                            field()
-                                .label(t!("servers.name").to_string())
-                                .child(Input::new(&name)),
-                        )
-                        .child(
-                            field()
-                                .label(t!("servers.address").to_string())
-                                .child(Input::new(&address)),
-                        )
-                        .child(
-                            field()
-                                .label(t!("servers.port").to_string())
-                                .child(Input::new(&port)),
-                        )
-                        .child(
-                            field().child(
-                                Checkbox::new("custom-dtls")
-                                    .label(t!("servers.use_dtls").to_string())
-                                    .checked(dtls)
-                                    .on_click(move |checked: &bool, _window, cx| {
-                                        let checked = *checked;
-                                        on_toggle.update(cx, |this, cx| {
-                                            if let Some(d) = this.custom_dialog.as_mut() {
-                                                d.dtls = checked;
-                                            }
-                                            cx.notify();
-                                        });
-                                    }),
-                            ),
-                        ),
+                    div()
+                        .flex()
+                        .gap_3()
+                        .child(field(t!("servers.address").into(), &state.address).flex_1())
+                        .child(field(t!("servers.port").into(), &state.port).w(px(96.0))),
                 )
-                .children(error.map(|e| Alert::error("custom-server-error", e)))
-                .footer(
-                    DialogFooter::new()
-                        .child(
-                            DialogClose::new()
-                                .child(Button::new("custom-cancel").label(t!("common.cancel"))),
-                        )
-                        .child(DialogAction::new().child(
-                            Button::new("custom-save").primary().label(if editing {
-                                t!("common.save")
-                            } else {
-                                t!("servers.add")
-                            }),
-                        )),
+                .child(div().flex().child(checkbox(
+                    "custom-dtls",
+                    t!("servers.use_dtls"),
+                    state.dtls,
+                    false,
+                    cx,
+                    move |checked, _, cx| {
+                        on_toggle.update(cx, |this, cx| {
+                            if let Some(d) = this.custom_dialog.as_mut() {
+                                d.dtls = checked;
+                            }
+                            cx.notify();
+                        });
+                    },
+                )))
+                .children(state.error.clone().map(Alert::error))
+                // `submit_custom` closes the dialog; a rejected submit leaves
+                // it open with its error shown.
+                .confirm(
+                    if editing {
+                        t!("common.save")
+                    } else {
+                        t!("servers.add")
+                    },
+                    move |_, cx| on_save.update(cx, |this, cx| this.submit_custom(cx)),
                 )
-                // A rejected submit keeps the dialog open with its error shown;
-                // `custom_dialog` is only cleared once the save went through.
-                .on_ok(move |_, _window, cx| {
-                    on_ok.update(cx, |this, cx| {
-                        this.submit_custom(cx);
-                        this.custom_dialog.is_none()
-                    })
-                })
-                .on_close(move |_, _window, cx| {
-                    on_close.update(cx, |this, cx| {
-                        this.custom_dialog = None;
-                        cx.notify();
-                    });
+                .on_cancel(move |_, cx| {
+                    on_cancel.update(cx, |this, _| this.custom_dialog = None);
                 })
         });
-        cx.notify();
     }
 
     fn submit_custom(&mut self, cx: &mut Context<Self>) {
@@ -438,8 +373,8 @@ impl ServersView {
             return;
         }
 
-        // Clearing this is what tells the dialog it may close (see `on_ok`).
         self.custom_dialog = None;
+        close_dialog(cx);
         self.notice = None;
         self.error = None;
         cx.notify();
@@ -529,285 +464,213 @@ impl ServersView {
         })
     }
 
-    fn render_installed(
-        &self,
-        theme: &gpui_kit::component::Theme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn render_installed(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let Some(info) = self.regions.as_ref() else {
-            return div()
-                .text_sm()
-                .text_color(theme.muted_foreground)
-                .child(
-                    self.regions_error
-                        .clone()
-                        .unwrap_or_else(|| t!("servers.regioninfo_unreadable").to_string()),
-                )
-                .into_any_element();
+            // Not known to have failed until the first read is done.
+            if self.regions_error.is_none() && matches!(self.state, LoadState::Loading) {
+                return loading_rows(2, theme);
+            }
+            let reason = self
+                .regions_error
+                .clone()
+                .unwrap_or_else(|| t!("servers.regioninfo_unreadable").to_string());
+            return Alert::new(Severity::Warning, reason).into_any_element();
         };
-
         if info.regions.is_empty() {
-            return empty_state(t!("servers.no_regions")).into_any_element();
+            return card(theme)
+                .child(empty_state(
+                    IconName::Globe,
+                    t!("servers.no_regions"),
+                    theme,
+                ))
+                .into_any_element();
         }
 
         let rows = info.regions.iter().enumerate().map(|(ix, region)| {
             let fields = region_service::region_fields(region);
-            let edit_region = region.clone();
-            let remove_region = region.clone();
+            let (edit_region, remove_region) = (region.clone(), region.clone());
+            // The address is what an edit actually changes, so show it.
             let target = format!(
                 "{}:{}{}",
                 fields.address,
                 fields.port,
                 if fields.dtls { " · DTLS" } else { "" }
             );
-            div()
-                .flex()
-                .items_center()
-                .gap_3()
-                .px_3()
-                .py_2()
-                .rounded_lg()
-                .bg(theme.secondary)
-                .border_1()
-                .border_color(theme.border)
+            server_row(ix, fields.name, target, theme, cx)
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .truncate()
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(fields.name),
-                        )
-                        // The address is what an edit actually changes, so show it.
-                        .child(
-                            div()
-                                .truncate()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(target),
-                        ),
-                )
-                .child(
-                    Button::new(SharedString::from(format!("edit-region-{ix}")))
+                    Button::new(("edit-region", ix))
                         .ghost()
-                        .xsmall()
-                        .icon(Icon::new(AppIcon::Pencil))
-                        .tooltip(t!("servers.edit_tooltip").to_string())
+                        .small()
+                        .icon(IconName::Pencil)
+                        .tooltip(t!("servers.edit_tooltip"))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.open_edit_dialog(edit_region.clone(), window, cx)
                         })),
                 )
                 .child(
-                    Button::new(SharedString::from(format!("remove-region-{ix}")))
+                    Button::new(("remove-region", ix))
                         .ghost()
-                        .xsmall()
-                        .danger()
-                        .icon(Icon::new(IconName::Delete))
-                        .tooltip(t!("servers.remove_tooltip").to_string())
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.confirm_remove_region(remove_region.clone(), window, cx)
+                        .small()
+                        .icon(IconName::Trash)
+                        .tooltip(t!("servers.remove_tooltip"))
+                        .on_click(cx.listener(move |this, _, _window, cx| {
+                            this.confirm_remove_region(remove_region.clone(), cx)
                         })),
                 )
-                .into_any_element()
         });
+        card(theme).children(rows).into_any_element()
+    }
 
+    fn render_available(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let servers = match &self.state {
+            LoadState::Loading => return loading_rows(4, theme),
+            LoadState::Failed(e) => {
+                return Alert::error(t!("servers.load_failed", error = e))
+                    .child(
+                        Button::new("servers-retry")
+                            .small()
+                            .label(t!("common.retry"))
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.state = LoadState::Loading;
+                                cx.notify();
+                                Self::load(cx);
+                            })),
+                    )
+                    .into_any_element();
+            }
+            LoadState::Loaded(servers) => servers,
+        };
+        // Hide servers that are already configured (matched on host:port).
+        let available: Vec<&Server> = servers.iter().filter(|s| !self.is_installed(s)).collect();
+        if available.is_empty() {
+            let text = if servers.is_empty() {
+                t!("servers.none_available")
+            } else {
+                t!("servers.all_added")
+            };
+            return card(theme)
+                .child(empty_state(IconName::Globe, text, theme))
+                .into_any_element();
+        }
+        let rows = available.into_iter().enumerate().map(|(ix, server)| {
+            let server_for_add = server.clone();
+            let detail = t!(
+                "servers.by_address",
+                owner = server.owner,
+                address = server.address,
+                port = server.port,
+            )
+            .to_string();
+            server_row(ix, server.name.clone(), detail, theme, cx).child(
+                Button::new(("add-server", server.id as usize))
+                    .small()
+                    .icon(IconName::Plus)
+                    .label(t!("servers.add"))
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        this.add_server(server_for_add.clone(), cx)
+                    })),
+            )
+        });
+        card(theme).children(rows).into_any_element()
+    }
+}
+
+/// A row of a card listing servers; add its buttons as children.
+fn server_row(ix: usize, name: String, detail: String, theme: &Theme, cx: &gpui::App) -> gpui::Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .px_4()
+        .py(px(10.0))
+        .when(ix > 0, |el| el.border_t_1().border_color(theme.border))
+        .child(thumbnail(None, IconName::Globe, 36.0, cx))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .ml_1()
+                .child(div().truncate().font_weight(FontWeight::MEDIUM).child(name))
+                .child(muted(detail, theme).truncate()),
+        )
+}
+
+fn loading_rows(count: usize, theme: &Theme) -> AnyElement {
+    pulsing(
         div()
             .flex()
             .flex_col()
             .gap_2()
-            .children(rows)
-            .into_any_element()
-    }
-
-    fn render_available(
-        &self,
-        theme: &gpui_kit::component::Theme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        match &self.state {
-            LoadState::Loading => div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .children((0..4).map(|_| {
-                    Skeleton::new()
-                        .w_full()
-                        .h(px(56.0))
-                        .rounded_lg()
-                        .into_any_element()
-                }))
-                .into_any_element(),
-            LoadState::Failed(e) => div()
-                .flex()
-                .items_center()
-                .gap_3()
-                .child(
-                    Alert::error(
-                        "servers-load-failed",
-                        t!("servers.load_failed", error = e).to_string(),
-                    )
-                    .flex_1(),
-                )
-                .child(
-                    Button::new("servers-retry")
-                        .label(t!("common.retry"))
-                        .on_click(cx.listener(|this, _, _window, cx| {
-                            this.state = LoadState::Loading;
-                            cx.notify();
-                            Self::load(cx);
-                        })),
-                )
-                .into_any_element(),
-            LoadState::Loaded(servers) if servers.is_empty() => {
-                empty_state(t!("servers.none_available")).into_any_element()
-            }
-            LoadState::Loaded(servers) => {
-                // Hide servers that are already configured (matched on host:port).
-                let available: Vec<&Server> =
-                    servers.iter().filter(|s| !self.is_installed(s)).collect();
-                if available.is_empty() {
-                    return empty_state(t!("servers.all_added")).into_any_element();
-                }
-                let rows = available.into_iter().map(|server| {
-                    let server_for_add = server.clone();
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .px_3()
-                        .py_2()
-                        .rounded_lg()
-                        .bg(theme.secondary)
-                        .border_1()
-                        .border_color(theme.border)
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .child(server.name.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child(
-                                            t!(
-                                                "servers.by_address",
-                                                owner = server.owner,
-                                                address = server.address,
-                                                port = server.port,
-                                            )
-                                            .to_string(),
-                                        ),
-                                ),
-                        )
-                        .child(
-                            Button::new(SharedString::from(format!("add-server-{}", server.id)))
-                                .primary()
-                                .xsmall()
-                                .icon(Icon::new(IconName::Plus))
-                                .label(t!("servers.add"))
-                                .on_click(cx.listener(move |this, _, _window, cx| {
-                                    this.add_server(server_for_add.clone(), cx)
-                                })),
-                        )
-                        .into_any_element()
-                });
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .children(rows)
-                    .into_any_element()
-            }
-        }
-    }
+            .children((0..count).map(|_| {
+                skeleton(theme)
+                    .w_full()
+                    .h(px(56.0))
+                    .rounded(px(CARD_RADIUS))
+            })),
+    )
+    .into_any_element()
 }
 
 impl Render for ServersView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-
-        page_root("servers-page", &theme)
-            .relative()
-            .overflow_y_scrollbar()
-            .gap_6()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_2xl()
-                            .font_weight(FontWeight::BOLD)
-                            .child(t!("nav.servers")),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(theme.muted_foreground)
-                            .child(t!("servers.description").to_string()),
-                    ),
-            )
-            .children(self.error.clone().map(|message| {
-                Alert::error("servers-error", message).on_close(cx.listener(
-                    |this, _, _window, cx| {
-                        this.error = None;
-                        cx.notify();
-                    },
-                ))
-            }))
-            .children(self.notice.clone().map(|message| {
-                Alert::success("servers-notice", message).on_close(cx.listener(
-                    |this, _, _window, cx| {
-                        this.notice = None;
-                        cx.notify();
-                    },
-                ))
-            }))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(section_label(t!("servers.installed_regions"), &theme))
-                            .child(
+        page("servers-page").child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(26.0))
+                .w_full()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            page_header(t!("nav.servers")).child(
                                 Button::new("add-custom-server")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(Icon::new(IconName::Plus))
+                                    .icon(IconName::Plus)
                                     .label(t!("servers.add_custom"))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.open_custom_dialog(window, cx)
                                     })),
                             ),
+                        )
+                        .child(muted(t!("servers.description"), &theme)),
+                )
+                .children(self.error.clone().map(|message| {
+                    Alert::error(message).on_close(
+                        "servers-error-close",
+                        cx.listener(|this, _, _window, cx| {
+                            this.error = None;
+                            cx.notify();
+                        }),
                     )
-                    .child(self.render_installed(&theme, cx)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(section_label(t!("servers.available"), &theme))
-                    .child(self.render_available(&theme, cx)),
-            )
+                }))
+                .children(self.notice.clone().map(|message| {
+                    Alert::new(Severity::Success, message).on_close(
+                        "servers-notice-close",
+                        cx.listener(|this, _, _window, cx| {
+                            this.notice = None;
+                            cx.notify();
+                        }),
+                    )
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(section_header(t!("servers.installed_regions")))
+                        .child(self.render_installed(&theme, cx)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(section_header(t!("servers.available")))
+                        .child(self.render_available(&theme, cx)),
+                ),
+        )
     }
 }

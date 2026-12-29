@@ -2,11 +2,14 @@
 // log output. Diagnostics survive via the log file (see `init_logging`).
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-use gpui_kit::*;
+use gpui::{
+    App, Bounds, KeyBinding, Menu, MenuItem, TitlebarOptions, WindowBounds, WindowOptions, actions,
+    point, prelude::*, px, size,
+};
 
-// Registers the app's `locales/` directory as a translation backend (merged
-// with gpui-component's built-ins via `extend!` below). English is the source
-// of truth; other languages only need to supply the keys they translate.
+// Registers the app's `locales/` directory as a translation backend. English
+// is the source of truth; other languages only need to supply the keys they
+// translate.
 // Must sit above the `mod`s so the `t!` macro is visible in every module.
 //
 // Uses the v1 locale format (locale from the filename suffix, e.g.
@@ -24,9 +27,6 @@ mod workspace;
 
 use backend::deeplink::{self, DeepLink};
 use backend::single_instance;
-
-// `rust_i18n::extend!` names the crate whose translations it merges.
-use gpui_kit::component as gpui_component;
 
 actions!(starlight, [Quit]);
 
@@ -151,24 +151,18 @@ fn main() {
         single_instance::Instance::Primary(listener) => listener,
     };
 
-    let http = std::sync::Arc::new(
-        reqwest_client::ReqwestClient::user_agent("Starlight").expect("http client"),
-    );
+    let http = std::sync::Arc::new(ui::image_client::ImageClient::new().expect("http client"));
 
-    gpui_kit::application()
+    gpui_platform::application()
         .with_assets(ui::icon::EmbeddedAssets)
         .with_http_client(http)
         .run(move |cx: &mut App| {
-            // Merge our locale overrides into gpui-component's translations
-            // before any component renders. Must run exactly once.
-            rust_i18n::extend!(gpui_component);
-            gpui_kit::init(cx);
-            ui::log_language::register();
             // Settings first — the theme preset and language come from them.
             settings::init(cx);
             updater::init(cx);
             rust_i18n::set_locale(&settings::get(cx).language);
             theme::init(cx);
+            ui::init(cx);
             backend::init(cx);
 
             // Serve open/activate requests forwarded by later instances.
@@ -195,19 +189,21 @@ fn main() {
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
-                    size(px(1024.), px(768.)),
+                    size(px(1200.), px(768.)),
                     cx,
                 ))),
-                titlebar: Some(gpui_kit::TitlebarOptions {
+                titlebar: Some(TitlebarOptions {
                     title: Some("Starlight".into()),
-                    ..gpui_kit::component::TitleBar::title_bar_options()
+                    appears_transparent: true,
+                    traffic_light_position: Some(point(px(16.0), px(15.0))),
                 }),
-                // Keep the window from shrinking small enough that the nav +
-                // settings sidebars crowd the content off-screen.
-                window_min_size: Some(size(px(820.0), px(600.0))),
+                // The title bar we draw moves the window itself.
+                app_owns_titlebar_drag: true,
+                // Room for the settings beside their navigation and the sidebar.
+                window_min_size: Some(size(px(900.0), px(600.0))),
                 app_id: Some("starlight".into()),
                 // GPUI defaults to server-side decorations. On Windows and
-                // macOS that's what we want — `title_bar_options` makes the
+                // macOS that's what we want: `titlebar` above makes the
                 // native titlebar transparent and we draw into it. On Linux
                 // there's no equivalent, so a compositor that honours the
                 // request (KWin, wlroots) draws a second titlebar above ours;
@@ -215,23 +211,23 @@ fn main() {
                 // CSD isn't available (X11 without a compositor falls back to
                 // server-side).
                 #[cfg(target_os = "linux")]
-                window_decorations: Some(WindowDecorations::Client),
+                window_decorations: Some(gpui::WindowDecorations::Client),
                 ..Default::default()
             };
 
-            // Mounts the workspace under gpui-kit's `Root`, which also draws
-            // the dialog, sheet and notification layers.
-            gpui_kit::open_window(options, cx, |window, cx| {
+            let window = cx.open_window(options, |window, cx| {
                 cx.new(|cx| workspace::Workspace::new(window, cx))
+            });
+            cx.spawn(async move |_| {
+                window.await.expect("failed to open the main window");
+                // The workspace is subscribed to the bus by now, so a link we
+                // opened with reaches it exactly like one forwarded by a
+                // second instance would.
+                if let Some(url) = &deep_link_url {
+                    handle_deep_link_url(url);
+                }
             })
-            .expect("failed to open the main window");
-
-            // The workspace is already subscribed to the bus, so a link we
-            // opened with reaches it exactly like one forwarded by a second
-            // instance would.
-            if let Some(url) = &deep_link_url {
-                handle_deep_link_url(url);
-            }
+            .detach();
         });
 }
 
@@ -243,7 +239,7 @@ mod i18n_tests {
     #[test]
     fn shallow_and_deep_keys_resolve() {
         rust_i18n::set_locale("en");
-        assert_eq!(rust_i18n::t!("nav.home"), "Home");
+        assert_eq!(rust_i18n::t!("nav.library"), "Library");
         assert_eq!(rust_i18n::t!("settings.page.appearance"), "Appearance");
         assert_eq!(
             rust_i18n::t!("profile.delete_desc", name = "X"),

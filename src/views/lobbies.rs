@@ -7,7 +7,10 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use gpui_kit::{prelude::FluentBuilder as _, *};
+use gpui::{
+    AnyElement, App, ClipboardItem, Context, Entity, FontWeight, Hsla, Render, SharedString, Task,
+    Window, div, prelude::*, px,
+};
 use log::warn;
 use rust_i18n::t;
 
@@ -16,18 +19,15 @@ use crate::backend::services::launch_service::{self, LobbyLaunchTarget};
 use crate::backend::services::profile_service::{self, ProfileEntry, ProfileModEntry};
 use crate::backend::services::region_service;
 use crate::backend::state::mod_catalog_cache;
-use crate::views::{empty_state, page_root, section_label};
-use gpui_kit::component::alert::Alert;
-use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::clipboard::Clipboard;
-use gpui_kit::component::dialog::{DialogAction, DialogClose, DialogFooter};
-use gpui_kit::component::radio::{Radio, RadioGroup};
-use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::skeleton::Skeleton;
-use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::tag::Tag;
-use gpui_kit::component::{ActiveTheme, Theme};
-use gpui_kit::component::{Disableable, Icon, IconName, Sizable, WindowExt};
+use crate::theme::{ActiveTheme as _, Theme};
+use crate::ui::button::Button;
+use crate::ui::controls::{
+    Alert, CARD_RADIUS, Severity, card, empty_state, pulsing, radio_row, skeleton, tag,
+};
+use crate::ui::icon::{Icon, IconName, Spinner};
+use crate::ui::overlay::{close_dialog, open_dialog};
+use crate::ui::profile_icon::{mod_thumbnail, profile_icon, thumbnail};
+use crate::views::{muted, page, page_header, section_header};
 
 /// How often the lobby list re-polls every enabled region.
 const REFRESH_INTERVAL_SECS: u64 = 12;
@@ -82,15 +82,6 @@ struct LaunchDialog {
     target: LobbyLaunchTarget,
     busy: bool,
     error: Option<String>,
-}
-
-/// Display fields for one row of the launch dialog's profile picker.
-struct TargetOption<'a> {
-    title: &'a str,
-    subtitle: &'a str,
-    /// Per-profile mod install preview (see `install_summary`); empty to hide.
-    detail: &'a str,
-    detail_color: Hsla,
 }
 
 impl LobbiesView {
@@ -299,7 +290,7 @@ impl LobbiesView {
         .detach();
     }
 
-    fn open_launch_dialog(&mut self, lobby: LobbyRow, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_launch_dialog(&mut self, lobby: LobbyRow, cx: &mut Context<Self>) {
         // Preselect the most-recently-launched profile that already has every
         // required mod installed (`self.profiles` is sorted last-launched
         // first); otherwise fall back to the most-recently-launched profile,
@@ -320,86 +311,46 @@ impl LobbiesView {
         });
         self.notice = None;
         let view = cx.entity();
-        window.open_dialog(cx, move |dialog, _window, cx| {
-            let view = view.clone();
-            // The dialog lives in the window's dialog layer and is rebuilt
-            // every frame, so its state is read back out of the view here
+        open_dialog(None, cx, move |dialog, _, cx| {
+            // Rebuilt every frame, so its state is read back out of the view
             // instead of being captured when it opened.
-            let Some((code, busy)) = view.read(cx).launch_dialog.as_ref().map(|state| {
-                (
-                    state
-                        .lobby
-                        .game
-                        .code
-                        .clone()
-                        .unwrap_or_else(|| "------".to_string()),
-                    state.busy,
-                )
-            }) else {
+            let Some(state) = view.read(cx).launch_dialog.as_ref() else {
                 return dialog;
             };
-            let body = launch_dialog_body(&view, cx);
-            let on_ok = view.clone();
-            let on_close = view.clone();
+            let busy = state.busy;
+            let code = state.lobby.game.code.as_deref().unwrap_or("------");
+            let title = t!("lobbies.dialog_title", code = code);
+            let (on_launch, on_cancel) = (view.clone(), view.clone());
             dialog
-                .title(t!("lobbies.dialog_title", code = code).to_string())
-                .w(px(460.0))
-                // A launch in flight can't be cancelled, so every way out of
-                // the dialog is closed off until it finishes or fails.
-                .close_button(!busy)
-                .overlay_closable(!busy)
-                .keyboard(!busy)
-                .child(body)
-                .footer(
-                    DialogFooter::new()
-                        .child(if busy {
-                            Button::new("launch-cancel")
-                                .label(t!("common.cancel"))
-                                .disabled(true)
-                                .into_any_element()
-                        } else {
-                            DialogClose::new()
-                                .child(Button::new("launch-cancel").label(t!("common.cancel")))
-                                .into_any_element()
-                        })
-                        .child(
-                            DialogAction::new().child(
-                                Button::new("launch-confirm")
-                                    .primary()
-                                    .icon(Icon::new(IconName::Play))
-                                    .label(if busy {
-                                        t!("lobbies.launching")
-                                    } else {
-                                        t!("lobbies.launch")
-                                    })
-                                    .loading(busy),
-                            ),
-                        ),
+                .title(title)
+                .width(480.0)
+                .child(launch_dialog_body(&view, cx))
+                // The launch is asynchronous and can't be cancelled: the
+                // dialog stays up until `submit_launch` closes it, or shows
+                // why it failed.
+                .confirm(
+                    if busy {
+                        t!("lobbies.launching")
+                    } else {
+                        t!("lobbies.launch")
+                    },
+                    move |_, cx| on_launch.update(cx, |this, cx| this.submit_launch(cx)),
                 )
-                // The launch is asynchronous: the dialog stays up (showing
-                // progress, or a failure) until `submit_launch` closes it.
-                .on_ok(move |_, window, cx| {
-                    on_ok.update(cx, |this, cx| this.submit_launch(window, cx));
-                    false
-                })
-                .on_close(move |_, _window, cx| {
-                    on_close.update(cx, |this, cx| {
-                        this.launch_dialog = None;
-                        cx.notify();
-                    });
+                .busy(busy)
+                .on_cancel(move |_, cx| {
+                    on_cancel.update(cx, |this, _| this.launch_dialog = None);
                 })
         });
         cx.notify();
     }
 
-    fn submit_launch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn submit_launch(&mut self, cx: &mut Context<Self>) {
         let Some(dialog) = self.launch_dialog.as_mut() else {
             return;
         };
         if dialog.busy {
             return;
         }
-        let window_handle = window.window_handle();
         dialog.busy = true;
         dialog.error = None;
         let lobby = dialog.lobby.clone();
@@ -421,11 +372,11 @@ impl LobbiesView {
                 })
                 .await;
 
-            let launched = outcome.is_ok();
             let _ = this.update(cx, |this, cx| {
                 match outcome {
                     Ok(summary) => {
                         this.launch_dialog = None;
+                        close_dialog(cx);
                         let mut message = String::new();
                         if !code.is_empty() {
                             this.copy_code(code.clone(), cx);
@@ -444,38 +395,30 @@ impl LobbiesView {
                 }
                 cx.notify();
             });
-            // The dialog itself lives in the window, so dismissing it takes a
-            // window update rather than just clearing `launch_dialog`.
-            if launched {
-                let _ = window_handle.update(cx, |_, window, cx| window.close_dialog(cx));
-            }
         })
         .detach();
     }
 
     fn render_lobbies(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         match &self.state {
-            LoadState::Loading => div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .children((0..4).map(|_| {
-                    Skeleton::new()
+            LoadState::Loading => {
+                pulsing(div().flex().flex_col().gap_2().children((0..4).map(|_| {
+                    skeleton(theme)
                         .w_full()
-                        .h(px(64.0))
-                        .rounded_lg()
-                        .into_any_element()
-                }))
-                .into_any_element(),
-            LoadState::RegionsUnavailable(reason) => Alert::warning(
-                "lobbies-regions-unavailable",
-                t!("lobbies.regions_unavailable", reason = reason).to_string(),
+                        .h(px(72.0))
+                        .rounded(px(CARD_RADIUS))
+                })))
+                .into_any_element()
+            }
+            LoadState::RegionsUnavailable(reason) => Alert::new(
+                Severity::Warning,
+                t!("lobbies.regions_unavailable", reason = reason),
             )
             .title(t!("lobbies.regions_unavailable_title"))
             .into_any_element(),
-            LoadState::Loaded(rows) if rows.is_empty() => {
-                empty_state(t!("lobbies.empty")).into_any_element()
-            }
+            LoadState::Loaded(rows) if rows.is_empty() => card(theme)
+                .child(empty_state(IconName::Gamepad, t!("lobbies.empty"), theme))
+                .into_any_element(),
             LoadState::Loaded(rows) => div()
                 .flex()
                 .flex_col()
@@ -509,38 +452,30 @@ impl LobbiesView {
             game.max_players.unwrap_or(0)
         );
         let meta_line = [players, map_name(game.map_id), row.region_label.clone()].join(" · ");
-
-        let is_open = game.status.as_deref() == Some("Lobby");
-        let status_text = game
+        let status = game
             .status
             .clone()
             .unwrap_or_else(|| t!("common.unknown").to_string());
-        let status_tag = if is_open {
-            Tag::success()
+        let status_color = if game.status.as_deref() == Some("Lobby") {
+            theme.success
         } else {
-            Tag::warning()
+            theme.warning
         };
-
-        let copy_code = code.clone();
         let row_for_launch = row.clone();
 
-        div()
+        card(theme)
             .flex()
             .items_center()
             .gap_3()
-            .px_3()
-            .py_2()
-            .rounded_lg()
-            .bg(theme.secondary)
-            .border_1()
-            .border_color(theme.border)
+            .px_4()
+            .py_3()
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap(px(3.0))
                     .child(
                         div()
                             .flex()
@@ -548,7 +483,8 @@ impl LobbiesView {
                             .gap_2()
                             .child(
                                 div()
-                                    .font_family(theme.mono_font_family.clone())
+                                    .font_family(theme.mono_font.clone())
+                                    .text_size(px(15.0))
                                     .font_weight(FontWeight::BOLD)
                                     .child(if code.is_empty() {
                                         "------".to_string()
@@ -556,286 +492,223 @@ impl LobbiesView {
                                         code.clone()
                                     }),
                             )
-                            .child(status_tag.small().outline().child(status_text))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_color(theme.muted_foreground)
-                                    .child(host),
-                            ),
+                            .child(tag(status, status_color, theme))
+                            .child(div().min_w_0().truncate().child(host)),
                     )
-                    .child(
-                        div()
-                            .truncate()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(meta_line),
-                    )
-                    .when(!game.mods.is_empty(), |s| {
-                        s.child(mod_chip_row(&game.mods, theme))
+                    .child(muted(meta_line, theme).truncate())
+                    .when(!game.mods.is_empty(), |el| {
+                        el.child(mod_chip_row(&game.mods, theme, cx).pt_1())
                     }),
             )
             // Nothing to copy for a lobby the server didn't give a code.
-            .children((!copy_code.is_empty()).then(|| {
-                // `Clipboard::on_copied` hands the value over by move, so it
-                // can't go through `cx.listener` (which takes events by ref).
-                let view = cx.entity();
-                Clipboard::new(SharedString::from(format!("copy-code-{copy_code}")))
-                    .value(copy_code.clone())
-                    .tooltip(t!("lobbies.copy_code").to_string())
-                    .on_copied(move |_, _window, cx| {
-                        view.update(cx, |this, cx| {
-                            this.notice = Some(t!("lobbies.code_copied_notice").to_string());
-                            cx.notify();
-                        });
-                    })
+            .children((!code.is_empty()).then(|| {
+                Button::new(("copy-code", ix))
+                    .ghost()
+                    .icon(IconName::Copy)
+                    .tooltip(t!("lobbies.copy_code"))
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        this.copy_code(code.clone(), cx);
+                        this.notice = Some(t!("lobbies.code_copied_notice").to_string());
+                        cx.notify();
+                    }))
             }))
             .child(
-                Button::new(SharedString::from(format!("launch-lobby-{ix}")))
-                    .primary()
-                    .xsmall()
-                    .icon(Icon::new(IconName::Play))
+                Button::new(("launch-lobby", ix))
+                    .icon(IconName::Play)
                     .label(t!("lobbies.launch"))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_launch_dialog(row_for_launch.clone(), window, cx)
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        this.open_launch_dialog(row_for_launch.clone(), cx)
                     })),
             )
             .into_any_element()
     }
 }
 
-/// Body of the launch dialog — the region line, the profile picker and the
-/// lobby's required mods. Built from the view's `launch_dialog` state, which
-/// the dialog layer re-reads on every frame.
+/// Body of the launch dialog: the region line, the profile picker and the
+/// lobby's required mods.
 fn launch_dialog_body(view: &Entity<LobbiesView>, cx: &App) -> AnyElement {
-    let theme = cx.theme().clone();
+    let theme = cx.theme();
     let this = view.read(cx);
     let Some(dialog) = this.launch_dialog.as_ref() else {
         return div().into_any_element();
     };
     let required_mods = &dialog.lobby.game.mods;
-    let no_mods: Vec<ProfileModEntry> = Vec::new();
 
-    let (mut targets, mut options): (Vec<LobbyLaunchTarget>, Vec<Radio>) = this
-        .profiles
-        .iter()
-        .map(|p| {
-            let bep_subtitle = if p.needs_bepinex(crate::settings::get(cx)) {
-                t!("lobbies.bepinex_will_install").to_string()
-            } else {
-                t!("lobbies.modded_profile").to_string()
-            };
-            let preview = preview_mod_installs(required_mods, &p.mods);
-            let (detail, detail_color) = install_summary(&preview, &theme);
-            let target = LobbyLaunchTarget::Existing(p.id.clone());
-            let radio = render_target_option(
-                TargetOption {
-                    title: &p.name,
-                    subtitle: &bep_subtitle,
-                    detail: &detail,
-                    detail_color,
-                },
-                target == dialog.target,
-                &theme,
-            );
-            (target, radio)
-        })
-        .unzip();
-    let temp_preview = preview_mod_installs(required_mods, &no_mods);
-    let (temp_detail, temp_detail_color) = install_summary(&temp_preview, &theme);
-    options.push(render_target_option(
-        TargetOption {
-            title: t!("lobbies.temporary_profile").as_ref(),
-            subtitle: t!("lobbies.temporary_profile_subtitle").as_ref(),
-            detail: &temp_detail,
-            detail_color: temp_detail_color,
-        },
-        dialog.target == LobbyLaunchTarget::Temporary,
-        &theme,
-    ));
-    targets.push(LobbyLaunchTarget::Temporary);
-
-    let selected = targets.iter().position(|t| *t == dialog.target);
-    let on_pick = view.clone();
-    let picker = RadioGroup::vertical("launch-profile-picker")
-        // Keep its natural height inside the scrolling list.
-        .flex_none()
-        .selected_index(selected)
-        .children(options)
-        .on_change(move |ix, _window, cx| {
-            let Some(target) = targets.get(*ix).cloned() else {
-                return;
-            };
-            on_pick.update(cx, |this, cx| {
-                if let Some(d) = this.launch_dialog.as_mut() {
-                    d.target = target;
-                }
-                cx.notify();
-            });
-        });
-
-    let mut items: Vec<AnyElement> = vec![
-        div()
-            .text_xs()
-            .text_color(theme.muted_foreground)
-            .child(t!("lobbies.region", region = dialog.lobby.region_label).to_string())
-            .into_any_element(),
-        section_label(t!("lobbies.profile"), &theme).into_any_element(),
-        div()
-            .id("launch-profile-list")
-            .flex()
-            .flex_col()
-            .max_h(px(220.0))
-            .overflow_y_scrollbar()
-            .child(picker)
-            .into_any_element(),
-    ];
-    if required_mods.is_empty() {
-        items.push(
-            div()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child(t!("lobbies.no_mods_required").to_string())
-                .into_any_element(),
-        );
-    } else {
-        items.push(section_label(t!("lobbies.required_mods"), &theme).into_any_element());
-        items.push(mod_chip_row(required_mods, &theme));
-    }
-    if let Some(err) = &dialog.error {
-        items.push(
-            Alert::error("launch-error", err.clone())
-                .small()
-                .into_any_element(),
-        );
-    }
+    let profiles = this.profiles.iter().map(|p| {
+        let subtitle = if p.needs_bepinex(crate::settings::get(cx)) {
+            t!("lobbies.bepinex_will_install")
+        } else {
+            t!("lobbies.modded_profile")
+        };
+        target_option(
+            LobbyLaunchTarget::Existing(p.id.clone()),
+            p.name.clone().into(),
+            subtitle.into(),
+            preview_mod_installs(required_mods, &p.mods),
+            profile_icon(p, 38.0, cx).into_any_element(),
+            view,
+            cx,
+        )
+    });
+    let temporary = target_option(
+        LobbyLaunchTarget::Temporary,
+        t!("lobbies.temporary_profile").into(),
+        t!("lobbies.temporary_profile_subtitle").into(),
+        preview_mod_installs(required_mods, &[]),
+        thumbnail(None, IconName::Rocket, 38.0, cx).into_any_element(),
+        view,
+        cx,
+    );
+    let options = div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .children(profiles)
+        .child(temporary);
 
     div()
         .flex()
         .flex_col()
-        .gap_3()
-        .children(items)
+        .gap_4()
+        .child(muted(
+            t!("lobbies.region", region = dialog.lobby.region_label),
+            theme,
+        ))
+        .map(|el| {
+            if required_mods.is_empty() {
+                el.child(muted(t!("lobbies.no_mods_required"), theme))
+            } else {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(label(t!("lobbies.required_mods")))
+                        .child(mod_chip_row(required_mods, theme, cx)),
+                )
+            }
+        })
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(label(t!("lobbies.profile")))
+                .child(options),
+        )
+        .children(dialog.error.clone().map(Alert::error))
         .into_any_element()
 }
 
-/// One option of the launch dialog's profile picker: the profile's name,
-/// BepInEx state and mod-install preview, framed as a selectable row.
-fn render_target_option(option: TargetOption, selected: bool, theme: &Theme) -> Radio {
-    let TargetOption {
-        title,
-        subtitle,
-        detail,
-        detail_color,
-    } = option;
-    // The group assigns ids by position.
-    Radio::new("target")
-        .small()
-        .accessibility_label(title.to_string())
-        .w_full()
-        .px_3()
-        .py_2()
-        .rounded_lg()
-        .bg(theme.background)
-        .border_1()
-        .border_color(if selected {
-            theme.primary
-        } else {
-            theme.border
+fn label(text: impl Into<SharedString>) -> impl IntoElement {
+    div().font_weight(FontWeight::MEDIUM).child(text.into())
+}
+
+/// One option of the launch dialog's profile picker: its name, BepInEx state
+/// and mod-install preview, framed as a selectable row.
+fn target_option(
+    target: LobbyLaunchTarget,
+    title: SharedString,
+    subtitle: SharedString,
+    preview: ModInstallPreview,
+    icon: AnyElement,
+    view: &Entity<LobbiesView>,
+    cx: &App,
+) -> impl IntoElement + use<> {
+    let theme = cx.theme();
+    let selected = view
+        .read(cx)
+        .launch_dialog
+        .as_ref()
+        .is_some_and(|dialog| dialog.target == target);
+    let (detail, detail_color) = install_summary(&preview, theme);
+    let id: SharedString = match &target {
+        LobbyLaunchTarget::Existing(id) => format!("target-{id}").into(),
+        LobbyLaunchTarget::Temporary => "temporary".into(),
+    };
+    let view = view.clone();
+    radio_row(id, title.clone(), selected, cx, move |_, _, cx| {
+        view.update(cx, |this, cx| {
+            if let Some(dialog) = this.launch_dialog.as_mut().filter(|dialog| !dialog.busy) {
+                dialog.target = target.clone();
+            }
+            cx.notify();
         })
-        .hover(|s| s.bg(theme.accent))
-        .child(
-            div()
-                .font_weight(FontWeight::MEDIUM)
-                .child(title.to_string()),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child(subtitle.to_string()),
-        )
-        .when(!detail.is_empty(), |s| {
-            s.child(
+    })
+    .child(icon)
+    .child(
+        div()
+            .flex_1()
+            .min_w_0()
+            .child(
                 div()
-                    .text_xs()
-                    .text_color(detail_color)
-                    .child(detail.to_string()),
+                    .truncate()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(title),
             )
-        })
+            .child(muted(subtitle, theme))
+            .when(!detail.is_empty(), |el| {
+                el.child(muted(detail, theme).text_color(detail_color))
+            }),
+    )
 }
 
 impl Render for LobbiesView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-
-        page_root("lobbies-page", &theme)
-            .relative()
-            .overflow_y_scrollbar()
-            .gap_6()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_2xl()
-                                    .font_weight(FontWeight::BOLD)
-                                    .child(t!("nav.lobbies")),
-                            )
-                            .when(self.refreshing, |s| {
-                                s.child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child(Spinner::new().xsmall())
-                                        .child(t!("lobbies.refreshing").to_string()),
-                                )
-                            }),
+        page("lobbies-page").child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(26.0))
+                .w_full()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(page_header(t!("nav.lobbies")))
+                        .child(muted(t!("lobbies.description"), &theme)),
+                )
+                .children(self.notice.clone().map(|message| {
+                    Alert::new(Severity::Success, message).on_close(
+                        "lobbies-notice-close",
+                        cx.listener(|this, _, _window, cx| {
+                            this.notice = None;
+                            cx.notify();
+                        }),
                     )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(theme.muted_foreground)
-                            .child(t!("lobbies.description").to_string()),
-                    ),
-            )
-            .children(self.notice.clone().map(|message| {
-                Alert::success("lobbies-notice", message).on_close(cx.listener(
-                    |this, _, _window, cx| {
-                        this.notice = None;
-                        cx.notify();
-                    },
-                ))
-            }))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(section_label(t!("lobbies.active"), &theme))
-                    .child(self.render_lobbies(&theme, cx)),
-            )
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(
+                            section_header(t!("lobbies.active")).children(self.refreshing.then(
+                                || {
+                                    muted(t!("lobbies.refreshing"), &theme)
+                                        .flex()
+                                        .flex_row_reverse()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(Spinner::new(13.0))
+                                },
+                            )),
+                        )
+                        .child(self.render_lobbies(&theme, cx)),
+                ),
+        )
     }
 }
 
-/// A wrapped row of [`render_mod_chip`]s for a lobby's required mods.
-fn mod_chip_row(mods: &[LobbyMod], theme: &Theme) -> AnyElement {
+/// A wrapped row of [`mod_chip`]s for a lobby's required mods.
+fn mod_chip_row(mods: &[LobbyMod], theme: &Theme, cx: &App) -> gpui::Div {
     div()
         .flex()
         .flex_wrap()
-        .gap_1p5()
-        .children(mods.iter().map(|m| render_mod_chip(m, theme)))
-        .into_any_element()
+        .gap(px(6.0))
+        .children(mods.iter().map(|m| mod_chip(m, theme, cx)))
 }
 
 /// A small icon + label for one of a lobby's required mods, correlated
@@ -843,7 +716,7 @@ fn mod_chip_row(mods: &[LobbyMod], theme: &Theme) -> AnyElement {
 /// back to the bare mod id with a default icon when the catalog has no match
 /// (or the lookup hasn't resolved yet), or to a generic "Unknown mod" label
 /// when the server didn't even send an id for this entry.
-fn render_mod_chip(lobby_mod: &LobbyMod, theme: &Theme) -> AnyElement {
+fn mod_chip(lobby_mod: &LobbyMod, theme: &Theme, cx: &App) -> impl IntoElement + use<> {
     let resolved = lobby_mod
         .id
         .as_deref()
@@ -860,33 +733,24 @@ fn render_mod_chip(lobby_mod: &LobbyMod, theme: &Theme) -> AnyElement {
         }
         (None, _, None) => t!("lobbies.unknown_mod").to_string(),
     };
-
-    let icon: AnyElement = match (&resolved, lobby_mod.id.as_deref()) {
-        (Some(_), Some(id)) => img(api::mod_thumbnail_url(id))
-            .w(px(14.0))
-            .h(px(14.0))
-            .flex_none()
-            .rounded_sm()
-            .object_fit(ObjectFit::Contain)
-            .into_any_element(),
-        _ => Icon::new(IconName::File)
-            .size(px(12.0))
-            .text_color(theme.muted_foreground)
-            .into_any_element(),
+    let icon = match (&resolved, lobby_mod.id.as_deref()) {
+        (Some(_), Some(id)) => mod_thumbnail(id, 16.0, cx).into_any_element(),
+        _ => Icon::new(IconName::Puzzle).size(13.0).into_any_element(),
     };
 
-    Tag::secondary()
-        .small()
-        .outline()
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(6.0))
+        .h(px(24.0))
+        .px_2()
+        .rounded(px(7.0))
+        .bg(theme.hover)
+        .text_size(px(12.0))
+        .text_color(theme.muted_foreground)
         .child(icon)
-        .child(
-            div()
-                .max_w(px(160.0))
-                .truncate()
-                .text_color(theme.muted_foreground)
-                .child(label),
-        )
-        .into_any_element()
+        .child(div().max_w(px(180.0)).truncate().child(label))
 }
 
 /// What launching `required` mods into a profile already holding `installed`

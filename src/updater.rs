@@ -1,22 +1,22 @@
 //! The self-updater's app-owned state: one [`UpdateState`] shared by the
 //! startup check, Settings → Updates, and the "update available"
-//! notification. Every transition goes through it, which is what makes a
+//! toast. Every transition goes through it, which is what makes a
 //! second check or install while one is running a no-op.
 //!
 //! Only Windows can install an update in place (see `update_service`), so
 //! the callers only reach this on Windows; it compiles everywhere so it can
 //! be built and tested off Windows too.
 
-use gpui_kit::component::WindowExt as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::notification::Notification;
-use gpui_kit::*;
+use gpui::{App, Global};
 use log::warn;
 use rust_i18n::t;
 
 use crate::backend::error::AppResult;
 use crate::backend::services::update_service::{self, UpdateInfo};
 use crate::settings as app_settings;
+use crate::ui::button::Button;
+use crate::ui::controls::Severity;
+use crate::ui::overlay::{Toast, toast};
 
 #[derive(Debug, Clone, Default)]
 pub enum UpdateState {
@@ -133,13 +133,12 @@ fn transition(cx: &mut App, transition: impl FnOnce(&mut UpdateState) -> bool) -
 }
 
 /// Check the user's release channel for a build newer than this one and, if
-/// there is one, offer it in a notification. Ignored while busy.
-pub fn check(window: &mut Window, cx: &mut App) {
+/// there is one, offer it in a toast. Ignored while busy.
+pub fn check(cx: &mut App) {
     if !transition(cx, UpdateState::begin_check) {
         return;
     }
     let channel = app_settings::get(cx).release_channel;
-    let window_handle = window.window_handle();
     cx.spawn(async move |cx| {
         let result = cx
             .background_executor()
@@ -152,20 +151,17 @@ pub fn check(window: &mut Window, cx: &mut App) {
         let found = result.clone().ok().flatten();
         cx.update(|cx| transition(cx, |s| s.finish_check(result)));
         if let Some(info) = found {
-            let _ = window_handle.update(cx, |_, window, cx| {
-                window.push_notification(notification(info), cx);
-            });
+            cx.update(|cx| offer(info, cx));
         }
     })
     .detach();
 }
 
 /// Download `info`, swap it in, relaunch, and quit. Ignored while busy.
-pub fn install(info: UpdateInfo, window: &mut Window, cx: &mut App) {
+pub fn install(info: UpdateInfo, cx: &mut App) {
     if !transition(cx, |s| s.begin_install(info.clone())) {
         return;
     }
-    let window_handle = window.window_handle();
     cx.spawn(async move |cx| {
         // Only whole-percent changes are sent, so 0..=100 always fits.
         let (tx, mut rx) = async_broadcast::broadcast::<Option<u8>>(101);
@@ -187,12 +183,9 @@ pub fn install(info: UpdateInfo, window: &mut Window, cx: &mut App) {
             Ok(()) => cx.update(|cx| cx.quit()),
             Err(e) => {
                 warn!("update install failed: {e}");
-                cx.update(|cx| transition(cx, |s| s.fail_install(e.to_string())));
-                let _ = window_handle.update(cx, |_, window, cx| {
-                    window.push_notification(
-                        Notification::error(t!("update.failed", error = e).to_string()),
-                        cx,
-                    );
+                cx.update(|cx| {
+                    transition(cx, |s| s.fail_install(e.to_string()));
+                    toast(Severity::Error, t!("update.failed", error = e), cx);
                 });
             }
         }
@@ -218,20 +211,23 @@ pub fn install_button(info: UpdateInfo, cx: &App) -> Button {
         .label(t!("update.restart"))
         .primary()
         .loading(state(cx).is_busy())
-        .on_click(move |_, window, cx| install(info.clone(), window, cx))
+        .on_click(move |_, _, cx| install(info.clone(), cx))
 }
 
-fn notification(info: UpdateInfo) -> Notification {
-    Notification::info(t!("update.available", version = info.version).to_string())
-        .id::<UpdateGlobal>()
-        .title(t!("update.title"))
-        .action(move |_, _, cx| install_button(info.clone(), cx))
+fn offer(info: UpdateInfo, cx: &mut App) {
+    Toast::new(
+        Severity::Info,
+        t!("update.available", version = info.version),
+    )
+    .title(t!("update.title"))
+    .key("update")
+    .sticky()
+    .action(move |cx| install_button(info.clone(), cx))
+    .show(cx);
 }
 
 #[cfg(test)]
 mod tests {
-    // Not `super::*`: that brings in `gpui_kit::*`, whose `test` attribute
-    // shadows std's.
     use super::{UpdateInfo, UpdateState, percent};
 
     fn info(version: &str) -> UpdateInfo {

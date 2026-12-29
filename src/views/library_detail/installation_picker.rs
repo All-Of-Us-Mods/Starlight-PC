@@ -1,6 +1,6 @@
 //! Persistent launch target selection for a profile.
 use super::*;
-use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
+use crate::ui::select::Select;
 
 impl LibraryDetailView {
     pub(super) fn installation_picker(
@@ -8,38 +8,35 @@ impl LibraryDetailView {
         profile: &ProfileEntry,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let selected = profile.installation_id.clone();
-        let installs = app_settings::get(cx).game_installations.clone();
-        let label = match profile.installation(app_settings::get(cx)) {
+        let settings = app_settings::get(cx);
+        let current = match profile.installation(settings) {
             Ok(game) => game.game_platform.display_name().to_string(),
             Err(_) => t!("profile.missing_install").to_string(),
         };
-        let view = cx.entity().downgrade();
-        Button::new("profile-installation")
-            .label(label)
-            .disabled(
-                self.bep_progress.is_some()
-                    || !self.updating_mods.is_empty()
-                    || self.running_count > 0,
-            )
-            .dropdown_menu(move |mut menu, _, _| {
-                let options = std::iter::once((None, t!("profile.default_install").to_string()))
-                    .chain(
-                        installs
-                            .iter()
-                            .map(|i| (Some(i.id.clone()), i.setup.label())),
-                    );
-                for (id, label) in options {
-                    let view = view.clone();
-                    menu = menu.item(PopupMenuItem::new(label).checked(id == selected).on_click(
-                        move |_, _, cx| {
-                            let id = id.clone();
-                            let _ = view.update(cx, |this, cx| this.set_installation(id, cx));
-                        },
-                    ));
-                }
-                menu
-            })
+        let (ids, labels): (Vec<_>, Vec<_>) =
+            std::iter::once((None, t!("profile.default_install").into()))
+                .chain(
+                    settings
+                        .game_installations
+                        .iter()
+                        .map(|i| (Some(i.id.clone()), i.setup.label().into())),
+                )
+                .unzip();
+        let selected = ids.iter().position(|id| *id == profile.installation_id);
+        let view = cx.entity();
+        Select::new(
+            "profile-installation",
+            t!("profile.launch_using"),
+            labels,
+            selected,
+            move |ix, _, cx| {
+                view.update(cx, |this, cx| this.set_installation(ids[ix].clone(), cx));
+            },
+        )
+        .text(current)
+        .disabled(
+            self.bep_progress.is_some() || !self.updating_mods.is_empty() || self.running_count > 0,
+        )
     }
 
     fn set_installation(&mut self, installation_id: Option<String>, cx: &mut Context<Self>) {

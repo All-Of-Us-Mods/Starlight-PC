@@ -10,7 +10,7 @@ pub mod state;
 #[cfg(test)]
 pub(crate) mod test_support;
 
-use gpui_kit::App;
+use gpui::App;
 use log::debug;
 
 /// Attach a default log-only subscriber to the event bus. Views that care

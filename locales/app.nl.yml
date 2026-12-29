@@ -1,14 +1,12 @@
 # Structure mirrors app.en.yml 1:1. Translate the value on each line; if you
 # leave a line in English or delete it, that string falls back to English at
 # runtime, so partial translations are fine. Keep %{placeholders} intact.
-# Component-internal strings (gpui-component) can optionally go into a
-# locales/ui.nl.yml file under a top-level "gpui_component:" namespace.
 nav:
-  home: Home
   explore: Ontdekken
   library: Bibliotheek
   servers: Servers
   lobbies: Lobby's
+  news: Nieuws
   settings: Instellingen
 common:
   cancel: Annuleren
@@ -26,19 +24,14 @@ time:
   hours_minutes: "%{hours}u %{minutes}m"
   minutes: "%{minutes} min"
   less_than_minute: "< 1 min"
-home:
-  news: Nieuws
-  trending: Populaire mods
 news:
-  unknown_date: Onbekende datum
   posted_by: "Geplaatst door %{author}"
-  content: Inhoud
 explore:
   search: Mods zoeken...
   load_failed: "Mods laden mislukt: %{error}"
   no_mods: Geen mods gevonden.
-  type_label: Type
   sort:
+    trending: Trending
     downloads: Downloads
     updated: Recent bijgewerkt
     newest: Nieuwste
@@ -69,6 +62,12 @@ library:
   card_stats: "%{mods} mods · %{played} gespeeld"
   last_launched: "Laatst gestart %{when}"
 mod:
+  links: Links
+  details: Details
+  creator: Maker
+  license: Licentie
+  last_updated: Bijgewerkt
+  created: Aangemaakt
   fallback_title: Mod
   new_profile_name: Nieuwe profielnaam
   empty_profile_name: Profielnaam mag niet leeg zijn
@@ -79,11 +78,8 @@ mod:
   install_version: "v%{version} installeren"
   downloads: "%{count} downloads"
   updated: "Bijgewerkt op %{date}"
-  type_label: "Type: %{kind}"
   about: Over
   changelog: Wijzigingslog
-  links: Links
-  licensed_under: "Gelicenseerd onder %{license}"
   resolving: Afhankelijkheden oplossen…
   installed: Geïnstalleerd.
   new_profile_chip: + Nieuw profiel
@@ -264,6 +260,9 @@ update:
   restart: Herstarten en bijwerken
   failed: "Bijwerken mislukt: %{error}"
 settings:
+  search: Instellingen zoeken
+  no_results: Geen instellingen gevonden.
+  custom_themes: Aangepaste thema's
   page:
     game: Spel
     launch: Starten
@@ -279,7 +278,6 @@ settings:
     cache: Cache
     download_urls: Download-URL's
     runner: Runner
-    runner_desc: 'Steam start via de Steam-client (Steam moet actief zijn). Stel voor gemodde launches de Steam-startopties van het spel in op WINEDLLOVERRIDES="winhttp=n,b" %command%.'
   among_us_path: Among Us-pad
   among_us_path_desc: Map die Among Us.exe bevat.
   auto_detect: Automatisch detecteren

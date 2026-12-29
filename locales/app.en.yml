@@ -1,14 +1,14 @@
 # Starlight UI translations (rust-i18n v1 format: locale comes from the
 # filename suffix, e.g. app.en.yml -> "en"). English is the source of truth;
 # other locales only need the keys they translate (missing keys fall back to
-# English). Keys are namespaced by page: nav, home, explore, library, profile,
+# English). Keys are namespaced by page: nav, explore, library, profile,
 # mod, news, lobbies, servers, settings, plus common.* shared bits.
 nav:
-  home: Home
   explore: Explore
   library: Library
   servers: Servers
   lobbies: Lobbies
+  news: News
   settings: Settings
 common:
   cancel: Cancel
@@ -26,19 +26,14 @@ time:
   hours_minutes: "%{hours}h %{minutes}m"
   minutes: "%{minutes} min"
   less_than_minute: "< 1 min"
-home:
-  news: News
-  trending: Trending Mods
 news:
-  unknown_date: Unknown date
   posted_by: "Posted by %{author}"
-  content: Content
 explore:
   search: Search mods...
   load_failed: "Failed to load mods: %{error}"
   no_mods: No mods found.
-  type_label: Type
   sort:
+    trending: Trending
     downloads: Downloads
     updated: Recently Updated
     newest: Newest
@@ -69,6 +64,12 @@ library:
   card_stats: "%{mods} mods · %{played} played"
   last_launched: "Last launched %{when}"
 mod:
+  links: Links
+  details: Details
+  creator: Creator
+  license: License
+  last_updated: Updated
+  created: Created
   fallback_title: Mod
   new_profile_name: New profile name
   empty_profile_name: Profile name cannot be empty
@@ -79,11 +80,8 @@ mod:
   install_version: "Install v%{version}"
   downloads: "%{count} downloads"
   updated: "Updated %{date}"
-  type_label: "Type: %{kind}"
   about: About
   changelog: Changelog
-  links: Links
-  licensed_under: "Licensed under %{license}"
   resolving: Resolving dependencies…
   installed: Installed.
   new_profile_chip: + New profile
@@ -275,6 +273,9 @@ update:
   checking: Checking for updates
   downloading: "Downloading Starlight %{version}"
 settings:
+  search: Search settings
+  no_results: No settings found.
+  custom_themes: Custom themes
   multiple_installations: Multiple installations
   multiple_installations_desc: Let profiles launch with a linked installation.
   linked_installs: Linked installations
@@ -299,7 +300,6 @@ settings:
     download_urls: Download URLs
     updates: Updates
     runner: Runner
-    runner_desc: 'Steam launches via the Steam client (Steam must be running). For modded launches, set the game''s Steam launch options to WINEDLLOVERRIDES="winhttp=n,b" %command%.'
   among_us_path: Among Us path
   among_us_path_desc: Folder containing Among Us.exe.
   auto_detect: Auto-detect
