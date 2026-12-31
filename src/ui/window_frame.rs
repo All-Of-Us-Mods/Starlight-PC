@@ -234,7 +234,8 @@ fn caption_button(kind: Caption, window: &Window, cx: &App) -> impl IntoElement 
         .text_color(theme.muted_foreground)
         .group(name)
         .hover(move |s| s.bg(hover_bg).text_color(hover_color))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        // Windows presses these itself, by the area above, but only if nothing
+        // stops the mouse-down. `occlude` already keeps it from the title bar.
         .when(!cfg!(windows), |el| {
             el.on_click(move |_, window, _| match kind {
                 Caption::Minimize => window.minimize_window(),
